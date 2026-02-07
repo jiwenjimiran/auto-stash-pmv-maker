@@ -27,7 +27,6 @@ DEFAULT_SETTINGS = {
     "clipmash_url": "http://localhost:5174",
     "audio_tracks_dir": "./audio_tracks",
     "output_dir": "./output",
-    "default_clip_count": 50,
 }
 
 
@@ -50,6 +49,20 @@ def save_settings(settings: dict) -> None:
         json.dump(settings, f, indent=2)
 
 
+def get_audio_duration(file_path: str) -> float:
+    """Get audio duration in seconds using ffprobe."""
+    import subprocess
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", file_path],
+            capture_output=True, text=True, timeout=10
+        )
+        return float(result.stdout.strip())
+    except Exception:
+        return 0.0
+
+
 def get_audio_files(audio_dir: str) -> list:
     """Get list of audio files from the audio directory."""
     audio_extensions = {".mp3", ".m4a", ".wav", ".flac", ".ogg", ".aac"}
@@ -60,10 +73,12 @@ def get_audio_files(audio_dir: str) -> list:
     files = []
     for path in audio_path.rglob("*"):
         if path.is_file() and path.suffix.lower() in audio_extensions:
+            duration = get_audio_duration(str(path))
             files.append({
                 "path": str(path),
                 "name": path.name,
                 "relative": str(path.relative_to(audio_path)),
+                "duration": duration,
             })
 
     files.sort(key=lambda x: x["name"].lower())
@@ -80,6 +95,39 @@ current_job = {
 job_lock = threading.Lock()
 
 
+def generate_output_filename(output_dir: str, search_term: str) -> str:
+    """Generate output filename with format pmv_<search>_<yyyy_mm_dd>(n).mp4"""
+    import re
+    from datetime import datetime
+
+    # Clean search term for filename
+    clean_term = re.sub(r'[^\w\s-]', '', search_term).strip()
+    clean_term = re.sub(r'[\s]+', '_', clean_term)[:30]
+
+    date_str = datetime.now().strftime("%Y_%m_%d")
+    base_name = f"pmv_{clean_term}_{date_str}"
+
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    # Check for existing files with same base name
+    existing = list(output_path.glob(f"{base_name}*.mp4"))
+
+    if not existing:
+        return f"{base_name}.mp4"
+
+    # Find highest number suffix
+    max_num = 0
+    pattern = re.compile(rf"{re.escape(base_name)}(?:\((\d+)\))?\.mp4$")
+    for f in existing:
+        match = pattern.match(f.name)
+        if match:
+            num = int(match.group(1)) if match.group(1) else 0
+            max_num = max(max_num, num)
+
+    return f"{base_name}({max_num + 1}).mp4"
+
+
 def run_compilation(
     performer: Optional[str],
     studio: Optional[str],
@@ -87,7 +135,7 @@ def run_compilation(
     tags: list,
     audio_path: str,
     output_dir: str,
-    clip_count: int,
+    clip_count: Optional[int],
     settings: dict,
 ):
     """Run the compilation in a background thread."""
@@ -122,20 +170,20 @@ def run_compilation(
                 }
             return
 
-        # Generate output name
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        # Determine search term for filename
         if performer:
-            name_str = performer.replace(" ", "_")[:20]
+            search_term = performer
         elif studio:
-            name_str = studio.replace(" ", "_")[:20]
+            search_term = studio
         elif search:
-            name_str = search.replace(" ", "_")[:20]
+            search_term = search
         elif tags:
-            name_str = "_".join(t[:10] for t in tags[:3])
+            search_term = "_".join(tags[:3])
         else:
-            name_str = "pmv"
+            search_term = "compilation"
 
-        output_name = f"pmv_{name_str}_{timestamp}.mp4"
+        # Generate output filename
+        output_name = generate_output_filename(output_dir, search_term)
 
         with job_lock:
             current_job["message"] = "Creating compilation..."
@@ -145,22 +193,22 @@ def run_compilation(
             marker_tags=tags if tags else None,
             audio_path=audio_path,
             output_name=output_name,
-            clip_count=clip_count,
+            clip_count=clip_count if clip_count else 100,  # High default, will be auto-calculated
             search_query=search if search else None,
             performer=performer if performer else None,
             studio=studio if studio else None,
         )
 
         if result:
-            # Move to output directory if specified
-            output_path = result
-            if output_dir:
-                import shutil
-                dest = Path(output_dir) / Path(result).name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if Path(result).exists():
-                    shutil.move(result, dest)
-                    output_path = str(dest)
+            # Move to output directory
+            import shutil
+            dest = Path(output_dir) / output_name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if Path(result).exists() and str(Path(result)) != str(dest):
+                shutil.move(result, dest)
+                output_path = str(dest)
+            else:
+                output_path = result
 
             with job_lock:
                 current_job = {
@@ -363,11 +411,19 @@ HTML_TEMPLATE = """
             <div class="row">
                 <div>
                     <label for="clipCount">Number of Clips</label>
-                    <input type="number" id="clipCount" name="clipCount" value="50" min="10" max="200">
+                    <select id="clipCount" name="clipCount">
+                        <option value="auto" selected>Auto (3s clips)</option>
+                        <option value="30">30</option>
+                        <option value="50">50</option>
+                        <option value="75">75</option>
+                        <option value="100">100</option>
+                        <option value="150">150</option>
+                    </select>
+                    <p class="help">Auto calculates based on audio duration</p>
                 </div>
                 <div>
                     <label for="outputDir">Output Directory</label>
-                    <input type="text" id="outputDir" name="outputDir" placeholder="Leave blank for default">
+                    <input type="text" id="outputDir" name="outputDir" value="{{ settings.output_dir }}">
                 </div>
             </div>
         </div>
@@ -409,6 +465,14 @@ HTML_TEMPLATE = """
             });
         });
 
+        // Format duration as mm:ss
+        function formatDuration(seconds) {
+            if (!seconds) return '';
+            const mins = Math.floor(seconds / 60);
+            const secs = Math.floor(seconds % 60);
+            return ` (${mins}:${secs.toString().padStart(2, '0')})`;
+        }
+
         // Load audio files
         function refreshAudio() {
             fetch('/api/audio')
@@ -422,7 +486,8 @@ HTML_TEMPLATE = """
                         files.forEach(f => {
                             const opt = document.createElement('option');
                             opt.value = f.path;
-                            opt.textContent = f.relative;
+                            opt.dataset.duration = f.duration || 0;
+                            opt.textContent = f.relative + formatDuration(f.duration);
                             select.appendChild(opt);
                         });
                     }
@@ -459,13 +524,25 @@ HTML_TEMPLATE = """
             e.preventDefault();
 
             const filterType = document.querySelector('input[name="filterType"]:checked').value;
+            const audioSelect = document.getElementById('audio');
+            const selectedOption = audioSelect.options[audioSelect.selectedIndex];
+            const audioDuration = parseFloat(selectedOption?.dataset?.duration) || 0;
+
+            // Calculate clip count: auto = duration / 3 seconds per clip
+            const clipCountValue = document.getElementById('clipCount').value;
+            let clipCount = null;  // null means auto-calculate on server
+            if (clipCountValue !== 'auto') {
+                clipCount = parseInt(clipCountValue);
+            }
+
             const data = {
                 performer: filterType === 'performer' ? document.getElementById('performer').value : '',
                 studio: filterType === 'studio' ? document.getElementById('studio').value : '',
                 search: filterType === 'search' ? document.getElementById('search').value : '',
                 tags: document.getElementById('tags').value,
                 audio: document.getElementById('audio').value,
-                clipCount: parseInt(document.getElementById('clipCount').value) || 50,
+                audioDuration: audioDuration,
+                clipCount: clipCount,
                 outputDir: document.getElementById('outputDir').value,
             };
 
@@ -572,6 +649,16 @@ def api_create():
     tags_str = data.get("tags", "").strip()
     tags = [t.strip() for t in tags_str.split(",") if t.strip()] if tags_str else []
 
+    # Calculate clip count if auto
+    clip_count = data.get("clipCount")
+    if clip_count is None:
+        # Auto: calculate based on audio duration with 3s clips
+        audio_duration = data.get("audioDuration", 0)
+        if audio_duration > 0:
+            clip_count = int(audio_duration / 3) + 5  # Add buffer
+        else:
+            clip_count = 50  # Fallback
+
     # Start background thread
     thread = threading.Thread(
         target=run_compilation,
@@ -582,7 +669,7 @@ def api_create():
             tags,
             data.get("audio", ""),
             data.get("outputDir", "").strip() or settings.get("output_dir", ""),
-            data.get("clipCount", 50),
+            clip_count,
             settings,
         ),
     )
