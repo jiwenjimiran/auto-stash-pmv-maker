@@ -1,19 +1,30 @@
 services:
+  clipmash:
+    image: ghcr.io/soundchaser128/clip-mash:latest
+    container_name: clipmash
+    network_mode: host
+    volumes:
+      # Mount Z drive for video access (same as Stash library)
+      - /mnt/z:/mnt/z
+      # ClipMash data directory for cache/config
+      - clipmash-data:/app/data
+    dns:
+      - 8.8.8.8
+      - 8.8.4.4
+    restart: unless-stopped
+
   pmv-creator:
     build: .
     container_name: pmv-creator
-    ports:
-      - "5889:5889"
+    network_mode: host
     volumes:
       # Mount Z drive for audio and output access
       - /mnt/z:/mnt/z
       # Persistent settings
       - ./settings.json:/app/settings.json
-    environment:
-      # Default Stash URL (can be changed in web UI)
-      - STASH_URL=http://host.docker.internal:9999
-      # Default ClipMash URL (can be changed in web UI)
-      - CLIPMASH_URL=http://host.docker.internal:5174
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    depends_on:
+      - clipmash
     restart: unless-stopped
+
+volumes:
+  clipmash-data:

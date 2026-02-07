@@ -22,9 +22,9 @@ SETTINGS_FILE = Path(__file__).parent.parent / "settings.json"
 
 # Default settings
 DEFAULT_SETTINGS = {
-    "stash_url": "http://localhost:9999",
+    "stash_url": "http://host.docker.internal:9999",
     "stash_api_key": "",
-    "clipmash_url": "http://localhost:5174",
+    "clipmash_url": "http://clipmash:5174",
     "audio_tracks_dir": "./audio_tracks",
     "output_dir": "./output",
 }
@@ -49,20 +49,6 @@ def save_settings(settings: dict) -> None:
         json.dump(settings, f, indent=2)
 
 
-def get_audio_duration(file_path: str) -> float:
-    """Get audio duration in seconds using ffprobe."""
-    import subprocess
-    try:
-        result = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
-             "-of", "default=noprint_wrappers=1:nokey=1", file_path],
-            capture_output=True, text=True, timeout=10
-        )
-        return float(result.stdout.strip())
-    except Exception:
-        return 0.0
-
-
 def get_audio_files(audio_dir: str) -> list:
     """Get list of audio files from the audio directory."""
     audio_extensions = {".mp3", ".m4a", ".wav", ".flac", ".ogg", ".aac"}
@@ -73,12 +59,10 @@ def get_audio_files(audio_dir: str) -> list:
     files = []
     for path in audio_path.rglob("*"):
         if path.is_file() and path.suffix.lower() in audio_extensions:
-            duration = get_audio_duration(str(path))
             files.append({
                 "path": str(path),
                 "name": path.name,
                 "relative": str(path.relative_to(audio_path)),
-                "duration": duration,
             })
 
     files.sort(key=lambda x: x["name"].lower())
@@ -465,14 +449,6 @@ HTML_TEMPLATE = """
             });
         });
 
-        // Format duration as mm:ss
-        function formatDuration(seconds) {
-            if (!seconds) return '';
-            const mins = Math.floor(seconds / 60);
-            const secs = Math.floor(seconds % 60);
-            return ` (${mins}:${secs.toString().padStart(2, '0')})`;
-        }
-
         // Load audio files
         function refreshAudio() {
             fetch('/api/audio')
@@ -486,8 +462,7 @@ HTML_TEMPLATE = """
                         files.forEach(f => {
                             const opt = document.createElement('option');
                             opt.value = f.path;
-                            opt.dataset.duration = f.duration || 0;
-                            opt.textContent = f.relative + formatDuration(f.duration);
+                            opt.textContent = f.relative;
                             select.appendChild(opt);
                         });
                     }
@@ -524,16 +499,10 @@ HTML_TEMPLATE = """
             e.preventDefault();
 
             const filterType = document.querySelector('input[name="filterType"]:checked').value;
-            const audioSelect = document.getElementById('audio');
-            const selectedOption = audioSelect.options[audioSelect.selectedIndex];
-            const audioDuration = parseFloat(selectedOption?.dataset?.duration) || 0;
 
-            // Calculate clip count: auto = duration / 3 seconds per clip
+            // Clip count: auto means server calculates based on audio duration
             const clipCountValue = document.getElementById('clipCount').value;
-            let clipCount = null;  // null means auto-calculate on server
-            if (clipCountValue !== 'auto') {
-                clipCount = parseInt(clipCountValue);
-            }
+            let clipCount = clipCountValue === 'auto' ? null : parseInt(clipCountValue);
 
             const data = {
                 performer: filterType === 'performer' ? document.getElementById('performer').value : '',
@@ -541,7 +510,6 @@ HTML_TEMPLATE = """
                 search: filterType === 'search' ? document.getElementById('search').value : '',
                 tags: document.getElementById('tags').value,
                 audio: document.getElementById('audio').value,
-                audioDuration: audioDuration,
                 clipCount: clipCount,
                 outputDir: document.getElementById('outputDir').value,
             };
@@ -649,15 +617,8 @@ def api_create():
     tags_str = data.get("tags", "").strip()
     tags = [t.strip() for t in tags_str.split(",") if t.strip()] if tags_str else []
 
-    # Calculate clip count if auto
-    clip_count = data.get("clipCount")
-    if clip_count is None:
-        # Auto: calculate based on audio duration with 3s clips
-        audio_duration = data.get("audioDuration", 0)
-        if audio_duration > 0:
-            clip_count = int(audio_duration / 3) + 5  # Add buffer
-        else:
-            clip_count = 50  # Fallback
+    # Clip count - None means auto (server will calculate based on audio duration)
+    clip_count = data.get("clipCount")  # None = auto, otherwise use provided value
 
     # Start background thread
     thread = threading.Thread(
