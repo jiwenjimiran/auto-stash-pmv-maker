@@ -46,8 +46,8 @@ class ClipMashAuto:
                 f"{self.clipmash_url}/api/system/configuration",
                 json={
                     "stash": {
-                        "stash_url": self.stash_url,
-                        "api_key": self.stash_api_key,
+                        "stashUrl": self.stash_url,
+                        "apiKey": self.stash_api_key,
                     },
                 },
                 timeout=10,
