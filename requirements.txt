@@ -1,3 +1,7 @@
 python-dotenv>=1.0.0
 requests>=2.31.0
 yt-dlp>=2024.1.0
+click>=8.0.0
+tqdm>=4.65.0
+librosa>=0.10.0
+numpy>=1.24.0

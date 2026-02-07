@@ -1,8 +1,10 @@
 """CLI entry point for PMV Creator."""
 
+import random
 import sys
+from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import click
 from tqdm import tqdm
@@ -139,8 +141,10 @@ def download_spotify(
 @click.option(
     "--tag",
     "-t",
+    "tags",
+    multiple=True,
     required=True,
-    help="Tag name to filter markers by (e.g., 'AI_physicalact')",
+    help="Tag name(s) to filter markers by. Can be specified multiple times (e.g., -t 'action' -t 'dance')",
 )
 @click.option(
     "--count",
@@ -163,19 +167,23 @@ def download_spotify(
 )
 @click.option(
     "--random/--sequential",
+    "use_random",
     default=True,
     help="Random selection vs sequential (default: random)",
 )
 @click.pass_context
 def extract_clips(
     ctx: click.Context,
-    tag: str,
+    tags: tuple,
     count: int,
     duration: Optional[float],
     output: Optional[Path],
-    random: bool,
+    use_random: bool,
 ) -> None:
-    """Extract video clips from Stash based on marker tags."""
+    """Extract video clips from Stash based on marker tags.
+
+    Supports multiple tags - clips matching ANY of the specified tags will be included.
+    """
     from .stash import StashClient, ClipExtractor
 
     config = ctx.obj["config"]
@@ -185,6 +193,7 @@ def extract_clips(
         sys.exit(1)
 
     output_dir = output or config.clips_dir
+    tag_list = list(tags)
 
     click.echo(f"Connecting to Stash at: {config.stash_url}")
 
@@ -194,12 +203,12 @@ def extract_clips(
         click.echo("Error: Could not connect to Stash. Check URL and API key.", err=True)
         sys.exit(1)
 
-    # Find markers with the specified tag
-    click.echo(f"Finding markers with tag: {tag}")
-    markers = client.find_all_scene_markers(tag_names=[tag], max_results=count * 2)
+    # Find markers with the specified tags
+    click.echo(f"Finding markers with tags: {', '.join(tag_list)}")
+    markers = client.find_all_scene_markers(tag_names=tag_list, max_results=count * 2)
 
     if not markers:
-        click.echo(f"No markers found with tag: {tag}", err=True)
+        click.echo(f"No markers found with tags: {', '.join(tag_list)}", err=True)
         sys.exit(1)
 
     click.echo(f"Found {len(markers)} markers")
@@ -216,7 +225,7 @@ def extract_clips(
             pbar.set_description(f"Extracting: {title[:30]}")
             pbar.update(1)
 
-        if random:
+        if use_random:
             clips = extractor.extract_random_clips(
                 markers,
                 count=count,
@@ -422,6 +431,36 @@ def analyze_audio(audio_path: Path, beats_per_clip: int) -> None:
 
 
 # =============================================================================
+# Audio Selection Helpers
+# =============================================================================
+
+
+def get_audio_files_from_directory(directory: Path) -> List[Path]:
+    """Recursively find all audio files in a directory."""
+    audio_extensions = {".mp3", ".m4a", ".wav", ".flac", ".ogg", ".aac", ".wma"}
+    audio_files = []
+
+    if not directory.exists():
+        return []
+
+    for path in directory.rglob("*"):
+        if path.is_file() and path.suffix.lower() in audio_extensions:
+            audio_files.append(path)
+
+    return audio_files
+
+
+def select_random_audio(config: Config) -> Optional[Path]:
+    """Select a random audio file from the audio_tracks directory."""
+    audio_files = get_audio_files_from_directory(config.audio_tracks_dir)
+
+    if not audio_files:
+        return None
+
+    return random.choice(audio_files)
+
+
+# =============================================================================
 # Full Pipeline Command
 # =============================================================================
 
@@ -430,22 +469,35 @@ def analyze_audio(audio_path: Path, beats_per_clip: int) -> None:
 @click.option(
     "--audio",
     "-a",
-    required=True,
     type=click.Path(exists=True, path_type=Path),
-    help="Path to audio file",
+    help="Path to audio file. If not provided, selects random audio from audio_tracks directory.",
 )
 @click.option(
     "--tag",
     "-t",
-    required=True,
-    help="Stash marker tag to use for clips",
+    "tags",
+    multiple=True,
+    help="Stash marker tag(s) to use for clips. Can be specified multiple times.",
+)
+@click.option(
+    "--search",
+    "-s",
+    help="Free-text search query (less precise, searches all fields).",
+)
+@click.option(
+    "--performer",
+    "-p",
+    help="Filter by performer name (exact match, more precise than --search).",
+)
+@click.option(
+    "--studio",
+    help="Filter by studio name (exact match, more precise than --search).",
 )
 @click.option(
     "--output",
     "-o",
-    required=True,
     type=click.Path(path_type=Path),
-    help="Output video file path",
+    help="Output video file path. If not provided, auto-generates based on tags/search and timestamp.",
 )
 @click.option(
     "--clip-count",
@@ -461,39 +513,224 @@ def analyze_audio(audio_path: Path, beats_per_clip: int) -> None:
     type=int,
     help="Beats per clip transition (default: 4)",
 )
+@click.option(
+    "--pattern",
+    "-p",
+    type=click.Choice(["random", "sequential", "all", "alternating"]),
+    default="random",
+    help="Clip swap pattern (default: random)",
+)
 @click.pass_context
 def full_pipeline(
     ctx: click.Context,
-    audio: Path,
-    tag: str,
-    output: Path,
+    audio: Optional[Path],
+    tags: tuple,
+    search: Optional[str],
+    performer: Optional[str],
+    studio: Optional[str],
+    output: Optional[Path],
     clip_count: int,
     beats_per_clip: int,
+    pattern: str,
 ) -> None:
     """Run the full PMV creation pipeline.
 
-    1. Extract clips from Stash by tag
+    Requires at least one of --tag, --search, --performer, or --studio.
+
+    1. Extract clips from Stash by tag(s), performer, studio, and/or search query
     2. Analyze audio for beats
     3. Generate PMV
+
+    Examples:
+
+        # Filter by performer name (most precise)
+        pmv-creator full-pipeline --performer "Mia Malkova"
+
+        # Filter by studio
+        pmv-creator full-pipeline --studio "Brazzers" -a music.mp3
+
+        # Performer + tag filter
+        pmv-creator full-pipeline --performer "Mia Malkova" -t blowjob
+
+        # Tags only
+        pmv-creator full-pipeline -t action -t dance -a music.mp3 -o output.mp4
+
+        # Free-text search (less precise)
+        pmv-creator full-pipeline --search "some keywords"
     """
-    # This invokes the other commands in sequence
-    ctx.invoke(
-        extract_clips,
-        tag=tag,
-        count=clip_count,
-        duration=None,
-        output=None,
-        random=True,
+    config = ctx.obj["config"]
+    tag_list = list(tags)
+
+    if not tag_list and not search and not performer and not studio:
+        click.echo("Error: At least one of --tag, --search, --performer, or --studio is required.", err=True)
+        sys.exit(1)
+
+    # Select audio file
+    if audio is None:
+        click.echo("No audio specified, selecting random audio from audio_tracks...")
+        audio = select_random_audio(config)
+        if audio is None:
+            click.echo(
+                f"Error: No audio files found in {config.audio_tracks_dir}. "
+                "Either provide --audio or add audio files to the audio_tracks directory.",
+                err=True,
+            )
+            sys.exit(1)
+        click.echo(f"Selected audio: {audio.name}")
+
+    # Generate output path if not provided
+    if output is None:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        if performer:
+            name_str = performer.replace(" ", "_")[:20]
+        elif studio:
+            name_str = studio.replace(" ", "_")[:20]
+        elif search:
+            name_str = search.replace(" ", "_")[:20]
+        else:
+            name_str = "_".join(t[:10] for t in tag_list[:3])
+        output = config.output_dir / f"pmv_{name_str}_{timestamp}.mp4"
+        click.echo(f"Output will be saved to: {output}")
+
+    # Use ClipMash pipeline for all compilation workflows
+    from .clipmash_auto import ClipMashAuto
+
+    auto = ClipMashAuto(
+        clipmash_url=getattr(config, "clipmash_url", "http://localhost:5174"),
+        stash_url=config.stash_url,
+        stash_api_key=config.stash_api_key,
     )
 
+    if not auto.check_health():
+        click.echo("Error: ClipMash is not running. Start it first.", err=True)
+        sys.exit(1)
+
+    result = auto.create_compilation(
+        marker_tags=tag_list or None,
+        audio_path=str(audio),
+        output_name=output.name,
+        clip_count=clip_count,
+        search_query=search,
+        performer=performer,
+        studio=studio,
+    )
+
+    if result:
+        click.echo(f"\nPMV saved to: {result}")
+    else:
+        click.echo("Failed to create PMV.", err=True)
+        sys.exit(1)
+
+
+# =============================================================================
+# Simple Create Command (Main Entry Point)
+# =============================================================================
+
+
+@cli.command("create")
+@click.argument("tags", nargs=-1)
+@click.option(
+    "--performer",
+    "-p",
+    help="Filter by performer name (exact match, most precise).",
+)
+@click.option(
+    "--studio",
+    help="Filter by studio name (exact match).",
+)
+@click.option(
+    "--search",
+    "-s",
+    help="Free-text search query (less precise, searches all fields).",
+)
+@click.option(
+    "--audio",
+    "-a",
+    type=click.Path(exists=True, path_type=Path),
+    help="Path to audio file. If not provided, selects random audio from audio_tracks directory.",
+)
+@click.option(
+    "--output",
+    "-o",
+    type=click.Path(path_type=Path),
+    help="Output video file path. If not provided, auto-generates based on tags/search.",
+)
+@click.option(
+    "--clips",
+    "-n",
+    default=50,
+    type=int,
+    help="Number of clips to extract (default: 50)",
+)
+@click.option(
+    "--beats",
+    "-b",
+    default=4,
+    type=int,
+    help="Beats per clip transition (default: 4)",
+)
+@click.option(
+    "--pattern",
+    type=click.Choice(["random", "sequential", "all", "alternating"]),
+    default="random",
+    help="Clip swap pattern (default: random)",
+)
+@click.pass_context
+def create(
+    ctx: click.Context,
+    tags: tuple,
+    performer: Optional[str],
+    studio: Optional[str],
+    search: Optional[str],
+    audio: Optional[Path],
+    output: Optional[Path],
+    clips: int,
+    beats: int,
+    pattern: str,
+) -> None:
+    """Create a PMV from Stash marker tags, performer, studio, or search query.
+
+    This is the main command. Provide marker tags as positional arguments,
+    a --performer, --studio, and/or --search. The system will:
+
+    1. Query Stash for clips matching those filters
+    2. Select an audio track (provided or random from audio_tracks folder)
+    3. Detect beats in the audio
+    4. Generate a PMV synchronized to the beat
+
+    Examples:
+
+        # Filter by performer (most precise)
+        pmv-creator create --performer "Mia Malkova"
+
+        # Filter by studio
+        pmv-creator create --studio "Brazzers" -a mysong.mp3
+
+        # Tags only
+        pmv-creator create action dance cumshot
+
+        # Performer + tag filter
+        pmv-creator create blowjob --performer "Mia Malkova"
+
+        # Full control
+        pmv-creator create anal --studio "Brazzers" -a song.m4a -o myvideo.mp4 -n 100
+    """
+    if not tags and not search and not performer and not studio:
+        click.echo("Error: Provide at least one tag, --performer, --studio, or --search.", err=True)
+        sys.exit(1)
+
+    # Delegate to full-pipeline
     ctx.invoke(
-        generate,
+        full_pipeline,
         audio=audio,
-        clips_dir=None,
+        tags=tags,
+        search=search,
+        performer=performer,
+        studio=studio,
         output=output,
-        beats_per_clip=beats_per_clip,
-        pattern="random",
-        preview=False,
+        clip_count=clips,
+        beats_per_clip=beats,
+        pattern=pattern,
     )
 
 

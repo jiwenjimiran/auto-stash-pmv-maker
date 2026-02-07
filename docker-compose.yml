@@ -1,0 +1,22 @@
+services:
+  pmv-creator:
+    build: .
+    container_name: pmv-creator
+    ports:
+      - "5889:5889"
+    volumes:
+      # Audio tracks - mount your music directory
+      - ./audio_tracks:/app/audio_tracks:ro
+      # Output directory for generated videos
+      - ./output:/app/output
+      # Persistent settings
+      - ./settings.json:/app/settings.json
+    environment:
+      # Default Stash URL (can be changed in web UI)
+      - STASH_URL=http://host.docker.internal:9999
+      # Default ClipMash URL (can be changed in web UI)
+      - CLIPMASH_URL=http://host.docker.internal:5174
+    extra_hosts:
+      # Allow container to access host services
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

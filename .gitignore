@@ -312,3 +312,5 @@ dist
 .yarn/install-state.gz
 .pnp.*
 
+
+/audio_tracks

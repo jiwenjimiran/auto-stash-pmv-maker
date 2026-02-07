@@ -18,6 +18,7 @@ class Config:
 
     # Paths
     audio_output_dir: Path
+    audio_tracks_dir: Path
     clips_dir: Path
     output_dir: Path
 
@@ -43,6 +44,7 @@ class Config:
     def ensure_directories(self) -> None:
         """Create output directories if they don't exist."""
         self.audio_output_dir.mkdir(parents=True, exist_ok=True)
+        self.audio_tracks_dir.mkdir(parents=True, exist_ok=True)
         self.clips_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -85,6 +87,9 @@ class Config:
         audio_output_dir = Path(
             os.getenv("AUDIO_OUTPUT_DIR", "./audio_downloads")
         )
+        audio_tracks_dir = Path(
+            os.getenv("AUDIO_TRACKS_DIR", "./audio_tracks")
+        )
         clips_dir = Path(os.getenv("CLIPS_DIR", "./clips"))
         output_dir = Path(os.getenv("OUTPUT_DIR", "./output"))
 
@@ -99,6 +104,7 @@ class Config:
             stash_url=stash_url,
             stash_api_key=stash_api_key,
             audio_output_dir=audio_output_dir,
+            audio_tracks_dir=audio_tracks_dir,
             clips_dir=clips_dir,
             output_dir=output_dir,
             ffmpeg_path=ffmpeg_path,

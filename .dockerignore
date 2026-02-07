@@ -1,0 +1,27 @@
+# Audio tracks are mounted as volumes, not built into image
+audio_tracks/
+
+# Output directory
+output/
+
+# Settings file (mounted as volume)
+settings.json
+
+# Git
+.git/
+.gitignore
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+
+# Misc
+*.md
+LICENSE

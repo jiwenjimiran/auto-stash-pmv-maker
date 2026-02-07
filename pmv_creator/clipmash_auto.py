@@ -4,7 +4,7 @@ import requests
 import time
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 import json
 
 
@@ -30,6 +30,29 @@ class ClipMashAuto:
         try:
             r = requests.get(f"{self.clipmash_url}/api/system/health", timeout=5)
             return r.json().get("status") == "ok"
+        except Exception:
+            return False
+
+    def ensure_stash_config(self) -> bool:
+        """Ensure ClipMash has Stash credentials configured for stash imports.
+
+        ClipMash stores config in-memory per session, so we push our Stash
+        URL and API key each time to guarantee the stash import works.
+        """
+        if not self.stash_api_key:
+            return False
+        try:
+            r = requests.post(
+                f"{self.clipmash_url}/api/system/configuration",
+                json={
+                    "stash": {
+                        "stash_url": self.stash_url,
+                        "api_key": self.stash_api_key,
+                    },
+                },
+                timeout=10,
+            )
+            return r.status_code == 200
         except Exception:
             return False
 
@@ -151,6 +174,82 @@ class ClipMashAuto:
 
         return deleted
 
+    def find_performer_id(self, name: str) -> Optional[str]:
+        """Look up a performer ID by name."""
+        query = """
+        query FindPerformer($name: String!) {
+            findPerformers(performer_filter: { name: { value: $name, modifier: EQUALS } }) {
+                performers { id name }
+            }
+        }
+        """
+        r = requests.post(
+            f"{self.stash_url}/graphql",
+            headers=self.stash_headers,
+            json={"query": query, "variables": {"name": name}},
+        )
+        data = r.json()
+        performers = data.get("data", {}).get("findPerformers", {}).get("performers", [])
+        if performers:
+            return performers[0]["id"]
+        # Try partial match if exact match fails
+        query = """
+        query FindPerformer($name: String!) {
+            findPerformers(performer_filter: { name: { value: $name, modifier: INCLUDES } }, filter: { per_page: 5 }) {
+                performers { id name }
+            }
+        }
+        """
+        r = requests.post(
+            f"{self.stash_url}/graphql",
+            headers=self.stash_headers,
+            json={"query": query, "variables": {"name": name}},
+        )
+        data = r.json()
+        performers = data.get("data", {}).get("findPerformers", {}).get("performers", [])
+        if performers:
+            print(f"No exact match for '{name}', using partial match: {performers[0]['name']}")
+            return performers[0]["id"]
+        return None
+
+    def find_studio_id(self, name: str) -> Optional[str]:
+        """Look up a studio ID by name."""
+        query = """
+        query FindStudio($name: String!) {
+            findStudios(studio_filter: { name: { value: $name, modifier: EQUALS } }) {
+                studios { id name }
+            }
+        }
+        """
+        r = requests.post(
+            f"{self.stash_url}/graphql",
+            headers=self.stash_headers,
+            json={"query": query, "variables": {"name": name}},
+        )
+        data = r.json()
+        studios = data.get("data", {}).get("findStudios", {}).get("studios", [])
+        if studios:
+            return studios[0]["id"]
+        # Try partial match
+        query = """
+        query FindStudio($name: String!) {
+            findStudios(studio_filter: { name: { value: $name, modifier: INCLUDES } }, filter: { per_page: 5 }) {
+                studios { id name }
+            }
+        }
+        """
+        r = requests.post(
+            f"{self.stash_url}/graphql",
+            headers=self.stash_headers,
+            json={"query": query, "variables": {"name": name}},
+        )
+        data = r.json()
+        studios = data.get("data", {}).get("findStudios", {}).get("studios", [])
+        if studios:
+            print(f"No exact match for '{name}', using partial match: {studios[0]['name']}")
+            return studios[0]["id"]
+        return None
+
     def list_marker_tags(self, min_count: int = 10) -> list:
         """List available marker tags from Stash."""
         query = """
@@ -225,70 +324,483 @@ class ClipMashAuto:
         data = r.json()
         return data["data"]["findSceneMarkers"]["scene_markers"]
 
+    def get_markers_by_filter(
+        self,
+        performer: Optional[str] = None,
+        studio: Optional[str] = None,
+        limit: int = 100,
+    ) -> list:
+        """Get scene markers from scenes matching performer and/or studio filters.
+
+        Uses Stash's SceneFilterType for precise filtering by performer ID or
+        studio ID. This is more accurate than free-text search.
+
+        Args:
+            performer: Performer name to filter by.
+            studio: Studio name to filter by.
+            limit: Maximum number of markers to return.
+
+        Returns:
+            List of scene markers. Only scenes with markers are included.
+        """
+        import random as _random
+
+        # Resolve names to IDs
+        performer_id = None
+        studio_id = None
+
+        if performer:
+            performer_id = self.find_performer_id(performer)
+            if not performer_id:
+                print(f"Performer '{performer}' not found in Stash")
+                return []
+            print(f"Found performer: {performer} (ID: {performer_id})")
+
+        if studio:
+            studio_id = self.find_studio_id(studio)
+            if not studio_id:
+                print(f"Studio '{studio}' not found in Stash")
+                return []
+            print(f"Found studio: {studio} (ID: {studio_id})")
+
+        if not performer_id and not studio_id:
+            print("No performer or studio specified")
+            return []
+
+        query = """
+        query FindScenes($filter: FindFilterType, $sceneFilter: SceneFilterType) {
+            findScenes(filter: $filter, scene_filter: $sceneFilter) {
+                count
+                scenes {
+                    id
+                    title
+                    scene_markers {
+                        id
+                        title
+                        seconds
+                        end_seconds
+                        primary_tag { id name }
+                    }
+                    files { path duration }
+                }
+            }
+        }
+        """
+
+        all_markers = []
+        page = 1
+        per_page = 100
+        total_scenes = 0
+        scenes_with_markers = 0
+        total_result_count = None
+
+        # Build scene filter
+        scene_filter = {}
+        if performer_id:
+            scene_filter["performers"] = {
+                "value": [performer_id],
+                "modifier": "INCLUDES",
+            }
+        if studio_id:
+            scene_filter["studios"] = {
+                "value": [studio_id],
+                "modifier": "INCLUDES",
+            }
+
+        while True:
+            r = requests.post(
+                f"{self.stash_url}/graphql",
+                headers=self.stash_headers,
+                json={
+                    "query": query,
+                    "variables": {
+                        "filter": {
+                            "per_page": per_page,
+                            "page": page,
+                            "sort": "updated_at",
+                            "direction": "DESC",
+                        },
+                        "sceneFilter": scene_filter,
+                    },
+                },
+            )
+            data = r.json()
+            find_result = data.get("data", {}).get("findScenes", {})
+            scenes = find_result.get("scenes", [])
+
+            if total_result_count is None:
+                total_result_count = find_result.get("count", 0)
+
+            if not scenes:
+                break
+
+            total_scenes += len(scenes)
+
+            for scene in scenes:
+                scene_files = scene.get("files", [])
+                if not scene_files:
+                    continue
+
+                scene_markers = scene.get("scene_markers", [])
+                if not scene_markers:
+                    continue
+
+                scenes_with_markers += 1
+
+                for marker in scene_markers:
+                    all_markers.append({
+                        "id": marker["id"],
+                        "title": marker.get("title", ""),
+                        "seconds": marker["seconds"],
+                        "end_seconds": marker.get("end_seconds"),
+                        "primary_tag": marker.get("primary_tag", {"id": "", "name": ""}),
+                        "scene": {
+                            "id": scene["id"],
+                            "title": scene.get("title", ""),
+                            "files": scene_files,
+                        },
+                    })
+
+            if len(scenes) < per_page or total_scenes >= (total_result_count or 0):
+                break
+
+            page += 1
+
+        filter_desc = []
+        if performer:
+            filter_desc.append(f"performer '{performer}'")
+        if studio:
+            filter_desc.append(f"studio '{studio}'")
+
+        if total_scenes == 0:
+            print(f"No scenes found for {' and '.join(filter_desc)}")
+        else:
+            print(f"Found {total_scenes} scenes for {' and '.join(filter_desc)}, "
+                  f"{scenes_with_markers} have markers ({len(all_markers)} total markers)")
+
+        _random.shuffle(all_markers)
+        return all_markers[:limit]
+
+    def get_markers_by_search(self, search_query: str, limit: int = 100) -> list:
+        """Get scene markers from scenes matching a free-text search query.
+
+        Uses Stash's FindFilterType.q which searches across scene titles,
+        performer names, studio names, codes, and other indexed fields.
+
+        Only scenes that have markers are useful -- scenes without markers are
+        skipped because markers define the actual clip-worthy segments.
+
+        The method paginates through ALL search results (using a stable sort
+        order) to find every scene with markers, then shuffles the collected
+        markers and returns up to ``limit``.
+
+        Args:
+            search_query: Free-text search (e.g., performer name, studio, title).
+            limit: Maximum number of markers to return.
+
+        Returns:
+            List of scene markers in the same format as get_markers_by_tag().
+            Only returns markers from scenes that actually have them.
+        """
+        import random as _random
+
+        query = """
+        query FindScenes($filter: FindFilterType) {
+            findScenes(filter: $filter) {
+                count
+                scenes {
+                    id
+                    title
+                    scene_markers {
+                        id
+                        title
+                        seconds
+                        end_seconds
+                        primary_tag { id name }
+                    }
+                    files { path duration }
+                }
+            }
+        }
+        """
+
+        all_markers = []
+        page = 1
+        per_page = 100
+        total_scenes = 0
+        scenes_with_markers = 0
+        total_result_count = None
+
+        # Paginate through ALL search results so we don't miss scenes with
+        # markers.  We use a stable sort (updated_at) instead of "random"
+        # because random re-shuffles on every page request, causing pages to
+        # overlap and miss results.
+        while True:
+            r = requests.post(
+                f"{self.stash_url}/graphql",
+                headers=self.stash_headers,
+                json={
+                    "query": query,
+                    "variables": {
+                        "filter": {
+                            "q": search_query,
+                            "per_page": per_page,
+                            "page": page,
+                            "sort": "updated_at",
+                            "direction": "DESC",
+                        }
+                    },
+                },
+            )
+            data = r.json()
+            find_result = data.get("data", {}).get("findScenes", {})
+            scenes = find_result.get("scenes", [])
+
+            if total_result_count is None:
+                total_result_count = find_result.get("count", 0)
+
+            if not scenes:
+                break
+
+            total_scenes += len(scenes)
+
+            for scene in scenes:
+                scene_files = scene.get("files", [])
+                if not scene_files:
+                    continue
+
+                scene_markers = scene.get("scene_markers", [])
+                if not scene_markers:
+                    continue  # Skip scenes without markers
+
+                scenes_with_markers += 1
+
+                for marker in scene_markers:
+                    all_markers.append({
+                        "id": marker["id"],
+                        "title": marker.get("title", ""),
+                        "seconds": marker["seconds"],
+                        "end_seconds": marker.get("end_seconds"),
+                        "primary_tag": marker.get("primary_tag", {"id": "", "name": ""}),
+                        "scene": {
+                            "id": scene["id"],
+                            "title": scene.get("title", ""),
+                            "files": scene_files,
+                        },
+                    })
+
+            # Stop if we've fetched all pages
+            if len(scenes) < per_page or total_scenes >= (total_result_count or 0):
+                break
+
+            page += 1
+
+        if total_scenes == 0:
+            print(f"No scenes found matching '{search_query}'")
+        else:
+            print(f"Found {total_scenes} scenes matching '{search_query}', "
+                  f"{scenes_with_markers} have markers ({len(all_markers)} total markers)")
+
+        # Shuffle so we get variety across runs, then trim to limit
+        _random.shuffle(all_markers)
+        return all_markers[:limit]
+
     def import_videos_to_clipmash(self, markers: list) -> list:
-        """Import videos from markers into ClipMash."""
+        """Import videos from Stash markers into ClipMash.
+
+        Uses ClipMash's ``type: "stash"`` import (passing Stash scene IDs)
+        so that ClipMash pulls scenes directly from Stash.  Falls back to
+        matching already-imported videos by file path.
+        """
         imported = []
         seen_scenes = set()
 
-        # Get existing videos in ClipMash
+        # Build lookup of existing ClipMash library videos by file path and stash scene ID
+        existing_by_path = {}
+        existing_by_stash_id = {}
         try:
             r = requests.get(f"{self.clipmash_url}/api/library/video?pageSize=1000")
             data = r.json()
-            existing = {v.get("filePath", "").replace("\\", "/"): v["id"] for v in data.get("content", [])}
+            for v in data.get("content", []):
+                vid_id = v.get("id") or (v.get("video", {}) or {}).get("id")
+                if not vid_id:
+                    continue
+                fp = (v.get("filePath") or "").replace("\\", "/")
+                if fp:
+                    existing_by_path[fp] = vid_id
+                stash_id = v.get("stashSceneId")
+                if stash_id is not None:
+                    existing_by_stash_id[str(stash_id)] = vid_id
         except Exception:
-            existing = {}
+            pass
+
+        # Collect unique Stash scene IDs that are NOT already in ClipMash
+        scene_ids_to_import = []
+        markers_by_scene = {}  # scene_id -> list of markers
 
         for marker in markers:
             scene = marker["scene"]
             scene_id = scene["id"]
 
+            if scene_id not in markers_by_scene:
+                markers_by_scene[scene_id] = []
+            markers_by_scene[scene_id].append(marker)
+
             if scene_id in seen_scenes:
                 continue
             seen_scenes.add(scene_id)
 
-            if not scene["files"]:
+            if not scene.get("files"):
                 continue
 
-            file_path = scene["files"][0]["path"]
-            file_path_normalized = file_path.replace("\\", "/")
-            duration = scene["files"][0].get("duration", 0)
+            file_path = scene["files"][0]["path"].replace("\\", "/")
 
-            # Add video to ClipMash library
-            try:
-                if file_path_normalized in existing:
-                    video_id = existing[file_path_normalized]
-                else:
-                    # Add new video with required fields
+            # Check if already in ClipMash (by stash scene ID or file path)
+            video_id = existing_by_stash_id.get(str(scene_id)) or existing_by_path.get(file_path)
+            if video_id:
+                for m in markers_by_scene[scene_id]:
+                    imported.append({
+                        "video_id": video_id,
+                        "scene_id": scene_id,
+                        "path": scene["files"][0]["path"],
+                        "marker": m,
+                    })
+            else:
+                scene_ids_to_import.append(scene_id)
+
+        # Batch-import new scenes from Stash using ClipMash's stash import.
+        # Import in small batches to avoid timeouts (each scene requires
+        # ffprobe + preview generation which can take several seconds).
+        if scene_ids_to_import:
+            # Push Stash credentials to ClipMash so it can pull scenes
+            self.ensure_stash_config()
+
+            BATCH_SIZE = 5
+            total_imported = 0
+            total_to_import = len(scene_ids_to_import)
+            failed_ids = []
+
+            for batch_start in range(0, total_to_import, BATCH_SIZE):
+                batch = scene_ids_to_import[batch_start:batch_start + BATCH_SIZE]
+                batch_num = batch_start // BATCH_SIZE + 1
+                total_batches = (total_to_import + BATCH_SIZE - 1) // BATCH_SIZE
+                print(f"  Importing batch {batch_num}/{total_batches} ({len(batch)} scenes)...", end="", flush=True)
+
+                try:
                     r = requests.post(
                         f"{self.clipmash_url}/api/library/video",
                         json={
-                            "path": file_path_normalized,
-                            "type": "local",
-                            "recurse": False,
+                            "type": "stash",
+                            "sceneIds": [int(sid) for sid in batch],
                         },
+                        timeout=60 * len(batch),  # ~60s per scene for ffprobe + preview
                     )
                     if r.status_code == 200:
                         result = r.json()
-                        if isinstance(result, list) and len(result) > 0:
-                            video_id = result[0].get("id")
-                            # Add to existing cache
-                            existing[file_path_normalized] = video_id
-                        else:
-                            continue
-                    else:
-                        continue
+                        if isinstance(result, list):
+                            for v in result:
+                                vid_id = v.get("id")
+                                stash_id = v.get("stashSceneId")
+                                fp = (v.get("filePath") or "").replace("\\", "/")
 
-                imported.append({
-                    "video_id": video_id,
-                    "scene_id": scene_id,
-                    "path": file_path,
-                    "marker": marker,
-                })
-            except Exception as e:
-                print(f"Error importing {file_path}: {e}")
-                continue
+                                if not vid_id:
+                                    continue
+
+                                # Update lookup caches
+                                if fp:
+                                    existing_by_path[fp] = vid_id
+                                if stash_id is not None:
+                                    existing_by_stash_id[str(stash_id)] = vid_id
+
+                                # Match back to our markers by stash scene ID
+                                matched_scene_id = str(stash_id) if stash_id is not None else None
+                                if matched_scene_id and matched_scene_id in markers_by_scene:
+                                    for m in markers_by_scene[matched_scene_id]:
+                                        imported.append({
+                                            "video_id": vid_id,
+                                            "scene_id": matched_scene_id,
+                                            "path": fp or m["scene"]["files"][0]["path"],
+                                            "marker": m,
+                                        })
+                            total_imported += len(result)
+                            print(f" OK ({len(result)} videos)")
+                        else:
+                            print(f" unexpected response type")
+                    else:
+                        print(f" HTTP {r.status_code}")
+                        failed_ids.extend(batch)
+                except Exception as e:
+                    print(f" error: {e}")
+                    failed_ids.extend(batch)
+
+            if total_imported > 0:
+                print(f"Imported {total_imported} videos from Stash via ClipMash")
+
+            # Fallback for any failed batches
+            if failed_ids:
+                print(f"Retrying {len(failed_ids)} failed scenes via directory import...")
+                self._fallback_local_import(
+                    markers, failed_ids, markers_by_scene,
+                    existing_by_path, imported,
+                )
 
         return imported
+
+    def _fallback_local_import(
+        self, markers, scene_ids_to_import, markers_by_scene,
+        existing_by_path, imported,
+    ):
+        """Fallback: import videos by scanning their parent directories."""
+        dirs_tried = set()
+        for marker in markers:
+            scene = marker["scene"]
+            scene_id = scene["id"]
+            if scene_id not in scene_ids_to_import:
+                continue
+            if not scene.get("files"):
+                continue
+
+            file_path = scene["files"][0]["path"]
+            parent_dir = str(Path(file_path).parent).replace("\\", "/")
+
+            if parent_dir in dirs_tried:
+                continue
+            dirs_tried.add(parent_dir)
+
+            try:
+                r = requests.post(
+                    f"{self.clipmash_url}/api/library/video",
+                    json={"type": "local", "path": parent_dir, "recurse": False},
+                    timeout=120,
+                )
+                if r.status_code == 200:
+                    result = r.json()
+                    if isinstance(result, list):
+                        for v in result:
+                            vid_id = v.get("id")
+                            fp = (v.get("filePath") or "").replace("\\", "/")
+                            if vid_id and fp:
+                                existing_by_path[fp] = vid_id
+            except Exception:
+                continue
+
+        # Now try matching the newly imported videos back to markers
+        for scene_id in scene_ids_to_import:
+            if scene_id not in markers_by_scene:
+                continue
+            for m in markers_by_scene[scene_id]:
+                scene = m["scene"]
+                if not scene.get("files"):
+                    continue
+                fp = scene["files"][0]["path"].replace("\\", "/")
+                video_id = existing_by_path.get(fp)
+                if video_id:
+                    imported.append({
+                        "video_id": video_id,
+                        "scene_id": scene_id,
+                        "path": scene["files"][0]["path"],
+                        "marker": m,
+                    })
 
     def create_markers_in_clipmash(self, imported_videos: list) -> list:
         """Create markers in ClipMash from Stash markers."""
@@ -328,44 +840,164 @@ class ClipMashAuto:
 
     def create_compilation(
         self,
-        marker_tag: str,
-        audio_path: str,
+        marker_tags: Optional[List[str]] = None,
+        audio_path: str = "",
         output_name: str = "compilation",
         clip_count: int = 50,
         min_clip_duration: float = 2.0,
         max_clip_duration: float = 6.0,
+        search_query: Optional[str] = None,
+        performer: Optional[str] = None,
+        studio: Optional[str] = None,
     ) -> Optional[str]:
         """
-        Create a full compilation from tag and audio.
+        Create a full compilation from tag(s)/search/performer/studio and audio.
 
         Args:
-            marker_tag: Name of the marker tag to filter by (e.g., "Blowjob_AI")
+            marker_tags: List of marker tag names to filter by (e.g., ["Blowjob_AI", "Cumshot"]).
+                        Optional. Multiple tags are OR'd together.
             audio_path: Path to the audio file
             output_name: Name for the output video
             clip_count: Number of clips to include
             min_clip_duration: Minimum clip duration in seconds
             max_clip_duration: Maximum clip duration in seconds
+            search_query: Free-text search query (less precise, searches all fields).
+            performer: Performer name to filter by (precise filter by performer ID).
+            studio: Studio name to filter by (precise filter by studio ID).
 
         Returns:
             Path to the generated video, or None if failed.
         """
+        if not marker_tags and not search_query and not performer and not studio:
+            print("Error: At least one of --tag, --search, --performer, or --studio must be provided")
+            return None
+
         print(f"\n=== Creating PMV Compilation ===")
-        print(f"Tag: {marker_tag}")
+        if performer:
+            print(f"Performer: {performer}")
+        if studio:
+            print(f"Studio: {studio}")
+        if search_query:
+            print(f"Search: {search_query}")
+        if marker_tags:
+            print(f"Tags: {', '.join(marker_tags)}")
         print(f"Audio: {audio_path}")
         print(f"Clips: {clip_count}")
 
-        # Step 1: Always get fresh random markers from Stash (100k+ markers available)
-        print(f"\n[1/5] Fetching random markers from Stash...")
-        stash_markers = self.get_markers_by_tag(marker_tag, limit=clip_count * 3)
+        # Step 1: Get markers from Stash
+        print(f"\n[1/5] Fetching markers from Stash...")
+
+        # Fetch more markers than needed to account for import failures
+        # We'll request 5x the clip count to ensure we have enough after failures
+        fetch_multiplier = 5
+        stash_markers = []
+
+        # Use performer/studio filter if specified (most precise)
+        if performer or studio:
+            stash_markers = self.get_markers_by_filter(
+                performer=performer,
+                studio=studio,
+                limit=clip_count * fetch_multiplier,
+            )
+            # Apply tag filter if also specified
+            if stash_markers and marker_tags:
+                tags_lower = [t.lower() for t in marker_tags]
+                stash_markers = [
+                    m for m in stash_markers
+                    if any(
+                        t in m.get("primary_tag", {}).get("name", "").lower()
+                        for t in tags_lower
+                    )
+                ]
+                print(f"Filtered to {len(stash_markers)} markers matching tags: {', '.join(marker_tags)}")
+        elif search_query and marker_tags:
+            # Both search and tags: search for scenes, then filter markers by tag(s)
+            stash_markers = self.get_markers_by_search(search_query, limit=clip_count * fetch_multiplier)
+            if stash_markers:
+                tags_lower = [t.lower() for t in marker_tags]
+                stash_markers = [
+                    m for m in stash_markers
+                    if any(
+                        t in m.get("primary_tag", {}).get("name", "").lower()
+                        for t in tags_lower
+                    )
+                ]
+                print(f"Filtered to {len(stash_markers)} markers matching tags: {', '.join(marker_tags)}")
+        elif search_query:
+            # Search only: get all markers from matching scenes
+            stash_markers = self.get_markers_by_search(search_query, limit=clip_count * fetch_multiplier)
+        elif marker_tags and len(marker_tags) == 1:
+            # Single tag: original behavior
+            stash_markers = self.get_markers_by_tag(marker_tags[0], limit=clip_count * fetch_multiplier)
+        elif marker_tags:
+            # Multiple tags: fetch markers for each tag and combine
+            per_tag_limit = (clip_count * fetch_multiplier) // len(marker_tags) + 1
+            for tag in marker_tags:
+                tag_markers = self.get_markers_by_tag(tag, limit=per_tag_limit)
+                stash_markers.extend(tag_markers)
+            import random
+            random.shuffle(stash_markers)
+
         if not stash_markers:
             print("No markers found in Stash!")
             return None
-        print(f"Found {len(stash_markers)} random markers from Stash")
+        print(f"Found {len(stash_markers)} markers from Stash")
 
-        # Import videos to ClipMash (will skip already-imported ones)
-        print(f"Importing videos to ClipMash...")
-        imported = self.import_videos_to_clipmash(stash_markers[:clip_count])
-        print(f"Imported {len(imported)} videos")
+        # Get song duration first so we know how many clips we actually need
+        print(f"\n[2/5] Uploading song and detecting beats...")
+        song_data = self.upload_song(audio_path)
+        if not song_data:
+            print("Failed to upload song!")
+            return None
+
+        song_id = song_data["songId"]
+        beats = song_data["beats"]
+        beat_offsets = beats.get("offsets", [])
+        song_duration = song_data.get("duration", 143)
+        print(f"Got {len(beat_offsets)} beats, song duration: {song_duration:.1f}s")
+
+        # Calculate minimum clips needed based on song duration and max clip length
+        # Add 20% buffer to account for clip length variation
+        avg_clip_duration = (min_clip_duration + max_clip_duration) / 2
+        min_clips_needed = int((song_duration / avg_clip_duration) * 1.2)
+        target_clips = max(clip_count, min_clips_needed)
+        print(f"Target clips: {target_clips} (minimum needed: {min_clips_needed} for {song_duration:.1f}s audio)")
+
+        # Import videos to ClipMash in batches, ensuring we get enough
+        print(f"\n[3/5] Importing videos to ClipMash...")
+
+        imported = []
+        markers_to_try = stash_markers.copy()
+        batch_size = target_clips  # Try to import target_clips worth initially
+        retry_count = 0
+        max_retries = 3
+
+        while len(imported) < min_clips_needed and markers_to_try and retry_count < max_retries:
+            # Calculate how many more we need
+            clips_needed = target_clips - len(imported)
+            if clips_needed <= 0:
+                break
+
+            # Take a batch of markers to try
+            batch_markers = markers_to_try[:clips_needed + 10]  # Request extra to account for failures
+            markers_to_try = markers_to_try[clips_needed + 10:]
+
+            if not batch_markers:
+                break
+
+            new_imported = self.import_videos_to_clipmash(batch_markers)
+            imported.extend(new_imported)
+
+            if len(imported) < min_clips_needed and markers_to_try:
+                print(f"  Have {len(imported)} clips, need {min_clips_needed}. Fetching more...")
+                retry_count += 1
+
+        unique_videos = len(set(item["video_id"] for item in imported))
+        print(f"Ready: {unique_videos} videos, {len(imported)} marker-clips")
+
+        if len(imported) < min_clips_needed:
+            print(f"Warning: Only got {len(imported)} clips, need {min_clips_needed} for full audio coverage")
+            print(f"  Video may end before audio completes if clip durations are short")
 
         # Create markers in ClipMash
         print(f"Creating markers in ClipMash...")
@@ -376,27 +1008,17 @@ class ClipMashAuto:
             print("No markers available!")
             return None
 
-        print(f"Using {len(cm_markers)} markers for compilation")
+        # Calculate total marker duration available
+        total_marker_duration = sum(
+            (m.get("end", m.get("start", 0) + 10) - m.get("start", 0))
+            for m in cm_markers
+        )
+        print(f"Using {len(cm_markers)} markers ({total_marker_duration:.1f}s total content) for {song_duration:.1f}s audio")
 
-        # Step 2: Upload song and get beats
-        print(f"\n[2/5] Uploading song and detecting beats...")
-        song_data = self.upload_song(audio_path)
-        if not song_data:
-            print("Failed to upload song!")
-            return None
-
-        song_id = song_data["songId"]
-        beats = song_data["beats"]
-        beat_offsets = beats.get("offsets", [])
-        print(f"Got {len(beat_offsets)} beats")
-
-        # Step 3: Get a new project ID
-        print(f"\n[3/5] Creating project...")
+        # Step 4: Get a new project ID and generate compilation
+        print(f"\n[4/5] Generating compilation (this may take a while)...")
         r = requests.get(f"{self.clipmash_url}/api/project/id")
         project_id = r.json().get("id", r.json()) if isinstance(r.json(), dict) else r.json()
-
-        # Step 4: Create the compilation
-        print(f"\n[4/5] Generating compilation (this may take a while)...")
 
         # Build proper SelectedMarker objects as required by ClipMash API
         # Select markers ensuring maximum video diversity (no same-video back-to-back)
@@ -610,11 +1232,14 @@ def main():
     load_dotenv(Path(".env"))
 
     parser = argparse.ArgumentParser(description="Automated PMV creation with ClipMash")
-    parser.add_argument("--tag", "-t", required=False, help="Marker tag to filter by (e.g., Blowjob_AI)")
+    parser.add_argument("--tag", "-t", action="append", help="Marker tag(s) to filter by. Can be specified multiple times (e.g., -t Blowjob_AI -t Cumshot)")
+    parser.add_argument("--performer", "-p", help="Filter by performer name (exact match, more precise than --search)")
+    parser.add_argument("--studio", help="Filter by studio name (exact match, more precise than --search)")
+    parser.add_argument("--search", "-s", help="Free-text search query (less precise, searches all fields)")
     parser.add_argument("--audio", "-a", required=False, help="Path to audio file")
     parser.add_argument("--output", "-o", default="pmv_compilation", help="Output filename (without extension)")
     parser.add_argument("--clips", "-n", type=int, default=50, help="Number of marker sources to use (default: 50)")
-    parser.add_argument("--seed", "-s", type=int, help="Random seed for reproducible marker selection")
+    parser.add_argument("--seed", type=int, help="Random seed for reproducible marker selection")
     parser.add_argument("--list-tags", action="store_true", help="List available marker tags and exit")
     parser.add_argument("--cleanup", action="store_true", help="Clean up temporary clips directory and exit")
 
@@ -642,8 +1267,10 @@ def main():
         sys.exit(0)
 
     # Validate required args for compilation
-    if not args.tag or not args.audio:
-        parser.error("--tag and --audio are required for compilation")
+    if not args.tag and not args.search and not args.performer and not args.studio:
+        parser.error("At least one of --tag, --search, --performer, or --studio is required")
+    if not args.audio:
+        parser.error("--audio is required for compilation")
 
     # Set random seed if provided (for reproducible runs)
     if args.seed is not None:
@@ -653,10 +1280,13 @@ def main():
 
     # Run the compilation
     result = auto.create_compilation(
-        marker_tag=args.tag,
+        marker_tags=args.tag,  # list from action="append", or None
         audio_path=args.audio,
         output_name=args.output,
         clip_count=args.clips,
+        search_query=args.search,
+        performer=args.performer,
+        studio=args.studio,
     )
 
     if result:
