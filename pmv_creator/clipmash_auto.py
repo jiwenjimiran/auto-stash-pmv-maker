@@ -1263,20 +1263,45 @@ class ClipMashAuto:
             finished = r.json() if r.text else []
 
             # Check for our project - finished is a list of filenames
+            found_filename = None
             for item in finished:
                 # Item can be a string (filename) or dict
                 if isinstance(item, str):
                     if output_name in item:
-                        print(f"\n=== Done! ===")
-                        print(f"Output filename: {item}")
-                        # Return just the filename - caller handles copying
-                        return {"filename": item, "status": "completed"}
+                        found_filename = item
+                        break
                 elif isinstance(item, dict):
                     if item.get("id") == project_id or output_name in item.get("fileName", ""):
-                        filename = item.get("fileName", output_name)
-                        print(f"\n=== Done! ===")
-                        print(f"Output filename: {filename}")
-                        return {"filename": filename, "status": "completed"}
+                        found_filename = item.get("fileName", output_name)
+                        break
+
+            if found_filename:
+                # File appears in finished list - wait for it to be fully written
+                # by checking that file size stabilizes
+                video_path = self.CLIPMASH_CACHE / "videos" / "finished" / found_filename
+                if video_path.exists():
+                    file_size = video_path.stat().st_size
+                    print(f"\n  Video file detected, waiting for write to complete...")
+
+                    # Wait for file size to stabilize (no change for 2 seconds)
+                    stable_count = 0
+                    last_size = file_size
+                    while stable_count < 2:
+                        time.sleep(1)
+                        try:
+                            current_size = video_path.stat().st_size
+                            if current_size == last_size and current_size > 0:
+                                stable_count += 1
+                            else:
+                                stable_count = 0
+                                last_size = current_size
+                            print(f"  File size: {current_size / (1024*1024):.1f} MB", end="\r")
+                        except Exception:
+                            break
+
+                    print(f"\n=== Done! ===")
+                    print(f"Output filename: {found_filename} ({last_size / (1024*1024):.1f} MB)")
+                    return {"filename": found_filename, "status": "completed"}
 
             # Check progress
             try:
