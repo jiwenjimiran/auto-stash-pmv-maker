@@ -22,6 +22,8 @@ services:
       - /mnt/z:/mnt/z
       # Persistent settings
       - ./settings.json:/app/settings.json
+      # Share ClipMash cache for cleanup and video copy
+      - clipmash-data:/clipmash-data
     depends_on:
       - clipmash
     restart: unless-stopped

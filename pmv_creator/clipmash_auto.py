@@ -152,14 +152,16 @@ class ClipMashAuto:
 
         return all_markers
 
+    # ClipMash cache is mounted at /clipmash-data in the pmv-creator container
+    CLIPMASH_CACHE = Path("/clipmash-data/cache")
+
     def cleanup_clips_directory(self) -> int:
-        """Clean up temporary clips directory to free disk space.
+        """Clean up temporary clips directory from shared ClipMash cache.
 
         Returns:
             Number of files deleted
         """
-        import shutil
-        clips_dir = Path(r"C:\Users\KittyTricks\AppData\Local\soundchaser128\stash-compilation-maker\cache\videos\clips")
+        clips_dir = self.CLIPMASH_CACHE / "videos" / "clips"
 
         if not clips_dir.exists():
             return 0
@@ -173,6 +175,76 @@ class ClipMashAuto:
                 pass
 
         return deleted
+
+    def cleanup_finished_video(self, filename: str) -> bool:
+        """Delete a finished video from ClipMash cache after copying.
+
+        Args:
+            filename: Name of the video file to delete
+
+        Returns:
+            True if deleted successfully
+        """
+        finished_path = self.CLIPMASH_CACHE / "videos" / "finished" / filename
+
+        try:
+            if finished_path.exists():
+                finished_path.unlink()
+                return True
+        except Exception:
+            pass
+        return False
+
+    def cleanup_old_music(self, keep_recent: int = 5) -> int:
+        """Clean up old uploaded music files, keeping the most recent ones.
+
+        Args:
+            keep_recent: Number of recent music folders to keep
+
+        Returns:
+            Number of folders deleted
+        """
+        import shutil
+
+        music_dir = self.CLIPMASH_CACHE / "music"
+
+        if not music_dir.exists():
+            return 0
+
+        try:
+            # Get directories sorted by modification time (newest first)
+            dirs = sorted(
+                [d for d in music_dir.iterdir() if d.is_dir()],
+                key=lambda x: x.stat().st_mtime,
+                reverse=True,
+            )
+
+            # Delete old ones (keep most recent)
+            deleted = 0
+            for old_dir in dirs[keep_recent:]:
+                try:
+                    shutil.rmtree(old_dir)
+                    deleted += 1
+                except Exception:
+                    pass
+
+            return deleted
+        except Exception:
+            return 0
+
+    def get_finished_video_path(self, filename: str) -> Optional[Path]:
+        """Get the path to a finished video in the shared cache.
+
+        Args:
+            filename: Name of the video file
+
+        Returns:
+            Path to the video file, or None if not found
+        """
+        video_path = self.CLIPMASH_CACHE / "videos" / "finished" / filename
+        if video_path.exists():
+            return video_path
+        return None
 
     def find_performer_id(self, name: str) -> Optional[str]:
         """Look up a performer ID by name."""
@@ -1251,31 +1323,20 @@ class ClipMashAuto:
     def download_finished_video(self, filename: str, output_path: str) -> bool:
         """Copy finished video from ClipMash cache to output path.
 
-        Since ClipMash runs in Docker and saves to /app/data/cache/videos/finished/,
-        we need to copy using Docker commands or shared volumes.
+        Uses the shared ClipMash cache volume mounted at /clipmash-data.
         """
-        import subprocess
-        import os
+        import shutil
+
+        source_path = self.CLIPMASH_CACHE / "videos" / "finished" / filename
 
         try:
-            # Use docker cp to copy from clipmash container to output path
-            source = f"clipmash:/app/data/cache/videos/finished/{filename}"
-            result = subprocess.run(
-                ["docker", "cp", source, output_path],
-                capture_output=True,
-                text=True,
-                timeout=300,  # 5 min timeout for large files
-            )
-            # docker cp may return non-zero due to chmod failures on NAS/Windows
-            # but the file is still copied successfully - check if file exists
-            if result.returncode == 0:
-                return True
-            # Check if file was actually copied despite the error
-            if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-                print(f"File copied successfully (ignoring chmod warning)")
-                return True
-            print(f"docker cp failed: {result.stderr}")
-            return False
+            if not source_path.exists():
+                print(f"Source video not found: {source_path}")
+                return False
+
+            # Copy file to output path
+            shutil.copy2(source_path, output_path)
+            return Path(output_path).exists()
         except Exception as e:
             print(f"Error copying video: {e}")
             return False
