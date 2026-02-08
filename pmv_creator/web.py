@@ -217,10 +217,19 @@ def run_compilation(
 
             # Copy from ClipMash container
             if auto.download_finished_video(filename, str(dest_path)):
+                # Clean up temporary files
+                clips_deleted = auto.cleanup_clips_directory()
+                auto.cleanup_finished_video(filename)
+                music_deleted = auto.cleanup_old_music(keep_recent=5)
+
+                cleanup_msg = ""
+                if clips_deleted > 0 or music_deleted > 0:
+                    cleanup_msg = f" (cleaned {clips_deleted} clips, {music_deleted} old songs)"
+
                 with job_lock:
                     current_job = {
                         "status": "completed",
-                        "message": f"Done! Video saved to: {dest_path}",
+                        "message": f"Done! Video saved to: {dest_path}{cleanup_msg}",
                         "progress": 100,
                         "result": str(dest_path),
                         "step": "done",
@@ -768,23 +777,35 @@ def api_create():
     data = request.json
     settings = load_settings()
 
-    # Parse tags
-    tags_str = data.get("tags", "").strip()
-    tags = [t.strip() for t in tags_str.split(",") if t.strip()] if tags_str else []
+    # Parse tags - handle both string ("tag1, tag2") and list (["tag1", "tag2"]) formats
+    tags_input = data.get("tags", "")
+    if isinstance(tags_input, list):
+        tags = [t.strip() for t in tags_input if isinstance(t, str) and t.strip()]
+    elif isinstance(tags_input, str):
+        tags = [t.strip() for t in tags_input.split(",") if t.strip()]
+    else:
+        tags = []
 
     # Clip count - None means auto (server will calculate based on audio duration)
     clip_count = data.get("clipCount")  # None = auto, otherwise use provided value
+
+    # Helper to safely get string value
+    def get_str(key, default=""):
+        val = data.get(key, default)
+        if isinstance(val, str):
+            return val.strip() or None
+        return None
 
     # Start background thread
     thread = threading.Thread(
         target=run_compilation,
         args=(
-            data.get("performer", "").strip() or None,
-            data.get("studio", "").strip() or None,
-            data.get("search", "").strip() or None,
+            get_str("performer"),
+            get_str("studio"),
+            get_str("search"),
             tags,
             data.get("audio", ""),
-            data.get("outputDir", "").strip() or settings.get("output_dir", ""),
+            get_str("outputDir") or settings.get("output_dir", ""),
             clip_count,
             settings,
         ),
