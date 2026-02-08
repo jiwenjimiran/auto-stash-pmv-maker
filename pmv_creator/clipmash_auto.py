@@ -691,10 +691,12 @@ class ClipMashAuto:
         existing_by_path = {}
         existing_by_stash_id = {}
         try:
-            r = requests.get(f"{self.clipmash_url}/api/library/video?pageSize=1000")
+            r = requests.get(f"{self.clipmash_url}/api/library/video?pageSize=5000")
             data = r.json()
-            for v in data.get("content", []):
-                vid_id = v.get("id") or (v.get("video", {}) or {}).get("id")
+            for item in data.get("content", []):
+                # ClipMash returns {video: {...}, markerCount: N} structure
+                v = item.get("video", {}) if isinstance(item, dict) and "video" in item else item
+                vid_id = v.get("id")
                 if not vid_id:
                     continue
                 fp = (v.get("filePath") or "").replace("\\", "/")
@@ -703,8 +705,9 @@ class ClipMashAuto:
                 stash_id = v.get("stashSceneId")
                 if stash_id is not None:
                     existing_by_stash_id[str(stash_id)] = vid_id
-        except Exception:
-            pass
+            print(f"  Found {len(existing_by_stash_id)} existing videos in ClipMash library")
+        except Exception as e:
+            print(f"  Warning: Could not load existing videos: {e}")
 
         # Collect unique Stash scene IDs that are NOT already in ClipMash
         scene_ids_to_import = []
