@@ -796,6 +796,22 @@ def api_create():
             return val.strip() or None
         return None
 
+    # Handle audio path - could be full path, relative path, or just filename
+    audio_path = data.get("audio", "")
+    if audio_path and not Path(audio_path).is_absolute():
+        # Try to find it in the audio tracks directory
+        audio_dir = settings.get("audio_tracks_dir", "")
+        if audio_dir:
+            full_path = Path(audio_dir) / audio_path
+            if full_path.exists():
+                audio_path = str(full_path)
+            else:
+                # Maybe it's just a filename - search for it
+                for f in Path(audio_dir).rglob("*"):
+                    if f.name == audio_path or str(f.relative_to(audio_dir)) == audio_path:
+                        audio_path = str(f)
+                        break
+
     # Start background thread
     thread = threading.Thread(
         target=run_compilation,
@@ -804,7 +820,7 @@ def api_create():
             get_str("studio"),
             get_str("search"),
             tags,
-            data.get("audio", ""),
+            audio_path,
             get_str("outputDir") or settings.get("output_dir", ""),
             clip_count,
             settings,
