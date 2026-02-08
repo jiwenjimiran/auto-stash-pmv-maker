@@ -849,7 +849,8 @@ class ClipMashAuto:
         search_query: Optional[str] = None,
         performer: Optional[str] = None,
         studio: Optional[str] = None,
-    ) -> Optional[str]:
+        progress_callback: Optional[callable] = None,
+    ) -> Optional[dict]:
         """
         Create a full compilation from tag(s)/search/performer/studio and audio.
 
@@ -886,6 +887,8 @@ class ClipMashAuto:
 
         # Step 1: Get markers from Stash
         print(f"\n[1/5] Fetching markers from Stash...")
+        if progress_callback:
+            progress_callback("fetching_markers", 15, "Fetching markers from Stash...")
 
         # Fetch more markers than needed to account for import failures
         # We'll request 5x the clip count to ensure we have enough after failures
@@ -945,6 +948,8 @@ class ClipMashAuto:
 
         # Get song duration first so we know how many clips we actually need
         print(f"\n[2/5] Uploading song and detecting beats...")
+        if progress_callback:
+            progress_callback("fetching_markers", 25, "Uploading song and detecting beats...")
         song_data = self.upload_song(audio_path)
         if not song_data:
             print("Failed to upload song!")
@@ -965,6 +970,8 @@ class ClipMashAuto:
 
         # Import videos to ClipMash in batches, ensuring we get enough
         print(f"\n[3/5] Importing videos to ClipMash...")
+        if progress_callback:
+            progress_callback("importing", 35, "Importing videos to ClipMash...")
 
         imported = []
         markers_to_try = stash_markers.copy()
@@ -1017,6 +1024,8 @@ class ClipMashAuto:
 
         # Step 4: Get a new project ID and generate compilation
         print(f"\n[4/5] Generating compilation (this may take a while)...")
+        if progress_callback:
+            progress_callback("rendering", 50, "Generating compilation...")
         r = requests.get(f"{self.clipmash_url}/api/project/id")
         project_id = r.json().get("id", r.json()) if isinstance(r.json(), dict) else r.json()
 
@@ -1186,25 +1195,16 @@ class ClipMashAuto:
                 # Item can be a string (filename) or dict
                 if isinstance(item, str):
                     if output_name in item:
-                        output_dir = r"C:\Users\KittyTricks\AppData\Local\soundchaser128\stash-compilation-maker\cache\videos\finished"
-                        output_path = f"{output_dir}\\{item}"
                         print(f"\n=== Done! ===")
-                        print(f"Output: {output_path}")
-                        # Cleanup temporary clips
-                        deleted = self.cleanup_clips_directory()
-                        if deleted > 0:
-                            print(f"Cleaned up {deleted} temporary clips")
-                        return output_path
+                        print(f"Output filename: {item}")
+                        # Return just the filename - caller handles copying
+                        return {"filename": item, "status": "completed"}
                 elif isinstance(item, dict):
                     if item.get("id") == project_id or output_name in item.get("fileName", ""):
-                        output_path = item.get("path", item.get("fileName"))
+                        filename = item.get("fileName", output_name)
                         print(f"\n=== Done! ===")
-                        print(f"Output: {output_path}")
-                        # Cleanup temporary clips
-                        deleted = self.cleanup_clips_directory()
-                        if deleted > 0:
-                            print(f"Cleaned up {deleted} temporary clips")
-                        return output_path
+                        print(f"Output filename: {filename}")
+                        return {"filename": filename, "status": "completed"}
 
             # Check progress
             try:
@@ -1220,6 +1220,65 @@ class ClipMashAuto:
                 pass  # Progress endpoint may return empty response
 
             time.sleep(2)
+
+    def get_progress(self) -> dict:
+        """Get current render progress from ClipMash."""
+        try:
+            r = requests.get(f"{self.clipmash_url}/api/progress", timeout=5)
+            if r.text:
+                progress = r.json()
+                if progress:
+                    for p in progress:
+                        if p.get("itemsFinished") is not None and p.get("itemsTotal"):
+                            return {
+                                "finished": p["itemsFinished"],
+                                "total": p["itemsTotal"],
+                                "percent": (p["itemsFinished"] / p["itemsTotal"]) * 100,
+                                "message": p.get("message", "Rendering..."),
+                            }
+        except Exception:
+            pass
+        return {"finished": 0, "total": 0, "percent": 0, "message": ""}
+
+    def get_finished_videos(self) -> list:
+        """Get list of finished videos from ClipMash."""
+        try:
+            r = requests.get(f"{self.clipmash_url}/api/project/finished", timeout=5)
+            return r.json() if r.text else []
+        except Exception:
+            return []
+
+    def download_finished_video(self, filename: str, output_path: str) -> bool:
+        """Copy finished video from ClipMash cache to output path.
+
+        Since ClipMash runs in Docker and saves to /app/data/cache/videos/finished/,
+        we need to copy using Docker commands or shared volumes.
+        """
+        import subprocess
+        import os
+
+        try:
+            # Use docker cp to copy from clipmash container to output path
+            source = f"clipmash:/app/data/cache/videos/finished/{filename}"
+            result = subprocess.run(
+                ["docker", "cp", source, output_path],
+                capture_output=True,
+                text=True,
+                timeout=300,  # 5 min timeout for large files
+            )
+            # docker cp may return non-zero due to chmod failures on NAS/Windows
+            # but the file is still copied successfully - check if file exists
+            if result.returncode == 0:
+                return True
+            # Check if file was actually copied despite the error
+            if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+                print(f"File copied successfully (ignoring chmod warning)")
+                return True
+            print(f"docker cp failed: {result.stderr}")
+            return False
+        except Exception as e:
+            print(f"Error copying video: {e}")
+            return False
 
 
 def main():

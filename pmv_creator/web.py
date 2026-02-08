@@ -132,6 +132,7 @@ def run_compilation(
                 "message": "Initializing...",
                 "progress": 5,
                 "result": None,
+                "step": "init",
             }
 
         auto = ClipMashAuto(
@@ -141,8 +142,9 @@ def run_compilation(
         )
 
         with job_lock:
-            current_job["message"] = "Checking ClipMash..."
-            current_job["progress"] = 10
+            current_job["message"] = "Checking ClipMash connection..."
+            current_job["progress"] = 8
+            current_job["step"] = "health_check"
 
         if not auto.check_health():
             with job_lock:
@@ -151,8 +153,16 @@ def run_compilation(
                     "message": "ClipMash is not running. Start it first.",
                     "progress": 0,
                     "result": None,
+                    "step": "failed",
                 }
             return
+
+        with job_lock:
+            current_job["message"] = "Configuring Stash connection..."
+            current_job["progress"] = 10
+
+        # Push Stash config to ClipMash
+        auto.ensure_stash_config()
 
         # Determine search term for filename
         if performer:
@@ -170,36 +180,83 @@ def run_compilation(
         output_name = generate_output_filename(output_dir, search_term)
 
         with job_lock:
-            current_job["message"] = "Creating compilation..."
-            current_job["progress"] = 20
+            current_job["message"] = f"Fetching markers from Stash..."
+            current_job["progress"] = 15
+            current_job["step"] = "fetching_markers"
+
+        def update_progress(step: str, progress: int, message: str):
+            """Callback to update job progress during compilation."""
+            with job_lock:
+                current_job["step"] = step
+                current_job["progress"] = progress
+                current_job["message"] = message
 
         result = auto.create_compilation(
             marker_tags=tags if tags else None,
             audio_path=audio_path,
             output_name=output_name,
-            clip_count=clip_count if clip_count else 100,  # High default, will be auto-calculated
+            clip_count=clip_count if clip_count else 100,
             search_query=search if search else None,
             performer=performer if performer else None,
             studio=studio if studio else None,
+            progress_callback=update_progress,
         )
 
-        if result:
-            # Move to output directory
-            import shutil
-            dest = Path(output_dir) / output_name
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if Path(result).exists() and str(Path(result)) != str(dest):
-                shutil.move(result, dest)
-                output_path = str(dest)
-            else:
-                output_path = result
+        if result and isinstance(result, dict) and result.get("status") == "completed":
+            # Copy video from ClipMash container to output directory
+            filename = result.get("filename", output_name)
+            dest_path = Path(output_dir) / filename
 
+            with job_lock:
+                current_job["message"] = f"Copying video to output directory..."
+                current_job["progress"] = 95
+                current_job["step"] = "copying"
+
+            # Ensure output directory exists
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+            # Copy from ClipMash container
+            if auto.download_finished_video(filename, str(dest_path)):
+                with job_lock:
+                    current_job = {
+                        "status": "completed",
+                        "message": f"Done! Video saved to: {dest_path}",
+                        "progress": 100,
+                        "result": str(dest_path),
+                        "step": "done",
+                    }
+            else:
+                # Fallback: try direct path if volumes are shared
+                clipmash_path = Path(f"/app/data/cache/videos/finished/{filename}")
+                if clipmash_path.exists():
+                    import shutil
+                    shutil.copy2(clipmash_path, dest_path)
+                    with job_lock:
+                        current_job = {
+                            "status": "completed",
+                            "message": f"Done! Video saved to: {dest_path}",
+                            "progress": 100,
+                            "result": str(dest_path),
+                            "step": "done",
+                        }
+                else:
+                    with job_lock:
+                        current_job = {
+                            "status": "failed",
+                            "message": f"Render completed but failed to copy video. File: {filename}",
+                            "progress": 0,
+                            "result": None,
+                            "step": "failed",
+                        }
+        elif result:
+            # Old-style string result (shouldn't happen with updated code)
             with job_lock:
                 current_job = {
                     "status": "completed",
-                    "message": f"Done! Video saved to: {output_path}",
+                    "message": f"Done! Video: {result}",
                     "progress": 100,
-                    "result": output_path,
+                    "result": str(result),
+                    "step": "done",
                 }
         else:
             with job_lock:
@@ -208,15 +265,19 @@ def run_compilation(
                     "message": "Failed to create compilation",
                     "progress": 0,
                     "result": None,
+                    "step": "failed",
                 }
 
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         with job_lock:
             current_job = {
                 "status": "failed",
                 "message": f"Error: {str(e)}",
                 "progress": 0,
                 "result": None,
+                "step": "failed",
             }
 
 
@@ -308,16 +369,42 @@ HTML_TEMPLATE = """
         .status.completed { background: #1e5f3a; }
         .status.failed { background: #5f1e1e; }
         .progress-bar {
-            height: 4px;
+            height: 8px;
             background: #333;
-            border-radius: 2px;
+            border-radius: 4px;
             margin-top: 10px;
             overflow: hidden;
         }
         .progress-bar-inner {
             height: 100%;
-            background: #00d4ff;
+            background: linear-gradient(90deg, #00d4ff, #00ff88);
             transition: width 0.3s ease;
+        }
+        .status-detail {
+            font-size: 0.85em;
+            color: #888;
+            margin-top: 8px;
+        }
+        .step-indicator {
+            display: flex;
+            gap: 5px;
+            margin-top: 10px;
+            flex-wrap: wrap;
+        }
+        .step {
+            padding: 4px 8px;
+            border-radius: 3px;
+            font-size: 0.75em;
+            background: #333;
+            color: #666;
+        }
+        .step.active {
+            background: #1e3a5f;
+            color: #00d4ff;
+        }
+        .step.done {
+            background: #1e5f3a;
+            color: #00ff88;
         }
         .help {
             font-size: 0.85em;
@@ -418,6 +505,16 @@ HTML_TEMPLATE = """
     <div id="status" class="status idle">
         <strong>Status:</strong> <span id="statusText">Ready</span>
         <div class="progress-bar"><div class="progress-bar-inner" id="progressBar" style="width: 0%"></div></div>
+        <div class="status-detail" id="statusDetail"></div>
+        <div class="step-indicator" id="stepIndicator">
+            <span class="step" data-step="init">Init</span>
+            <span class="step" data-step="health_check">Check</span>
+            <span class="step" data-step="fetching_markers">Markers</span>
+            <span class="step" data-step="importing">Import</span>
+            <span class="step" data-step="rendering">Render</span>
+            <span class="step" data-step="copying">Copy</span>
+            <span class="step" data-step="done">Done</span>
+        </div>
     </div>
 
     <div class="section" style="margin-top: 20px;">
@@ -473,6 +570,26 @@ HTML_TEMPLATE = """
         }
         refreshAudio();
 
+        // Step order for progress tracking
+        const stepOrder = ['init', 'health_check', 'fetching_markers', 'importing', 'rendering', 'copying', 'done'];
+
+        function updateStepIndicator(currentStep) {
+            const steps = document.querySelectorAll('.step');
+            const currentIndex = stepOrder.indexOf(currentStep);
+
+            steps.forEach((step, idx) => {
+                const stepName = step.dataset.step;
+                const stepIndex = stepOrder.indexOf(stepName);
+
+                step.classList.remove('active', 'done');
+                if (stepIndex < currentIndex) {
+                    step.classList.add('done');
+                } else if (stepIndex === currentIndex) {
+                    step.classList.add('active');
+                }
+            });
+        }
+
         // Poll job status
         function pollStatus() {
             fetch('/api/status')
@@ -481,6 +598,7 @@ HTML_TEMPLATE = """
                     const statusDiv = document.getElementById('status');
                     const statusText = document.getElementById('statusText');
                     const progressBar = document.getElementById('progressBar');
+                    const statusDetail = document.getElementById('statusDetail');
                     const submitBtn = document.getElementById('submitBtn');
 
                     statusDiv.className = 'status ' + job.status;
@@ -488,8 +606,25 @@ HTML_TEMPLATE = """
                     progressBar.style.width = job.progress + '%';
                     submitBtn.disabled = job.status === 'running';
 
+                    // Update step indicator
+                    if (job.step) {
+                        updateStepIndicator(job.step);
+                    }
+
+                    // Show render progress detail if available
+                    if (job.render_progress) {
+                        const rp = job.render_progress;
+                        statusDetail.textContent = `Rendering: ${rp.finished}/${rp.total} clips (${rp.percent.toFixed(0)}%)`;
+                    } else if (job.status === 'idle') {
+                        statusDetail.textContent = '';
+                    } else if (job.status === 'completed') {
+                        statusDetail.textContent = 'Video generation complete!';
+                    } else if (job.status === 'failed') {
+                        statusDetail.textContent = '';
+                    }
+
                     if (job.status === 'running') {
-                        setTimeout(pollStatus, 1000);
+                        setTimeout(pollStatus, 1500);
                     }
                 });
         }
@@ -585,7 +720,27 @@ def api_audio():
 @app.route("/api/status")
 def api_status():
     with job_lock:
-        return jsonify(current_job)
+        job = current_job.copy()
+
+    # If job is running and in rendering step, get progress from ClipMash
+    if job.get("status") == "running" and job.get("step") in ["rendering", "importing"]:
+        try:
+            settings = load_settings()
+            auto = ClipMashAuto(
+                clipmash_url=settings.get("clipmash_url", "http://localhost:5174"),
+                stash_url=settings.get("stash_url", "http://localhost:9999"),
+                stash_api_key=settings.get("stash_api_key", ""),
+            )
+            progress = auto.get_progress()
+            if progress.get("total", 0) > 0:
+                job["render_progress"] = progress
+                # Calculate overall progress: 50-90% is rendering
+                render_pct = progress["percent"]
+                job["progress"] = 50 + int(render_pct * 0.4)  # 50% + up to 40%
+        except Exception:
+            pass
+
+    return jsonify(job)
 
 
 @app.route("/api/settings", methods=["POST"])
