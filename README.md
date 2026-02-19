@@ -1,23 +1,17 @@
 # Auto Stash PMV Maker
 
-Automated PMV (Porn Music Video) creation system that generates beat-synchronized three-panel videos from Stash scene markers.
+Automated PMV (Porn Music Video) creation system that generates beat-synchronized compilation videos from Stash scene markers using ClipMash.
 
 ## Overview
 
 This tool creates PMVs by:
-1. Querying your Stash database for scene markers -- by **search query** (performer, studio, title) and/or **marker tag(s)**
-2. Extracting video clips from those markers
-3. Analyzing an audio track to detect beats (or picking a random track from your `audio_tracks/` folder)
-4. Building a timeline that maps clips to beat intervals
-5. Rendering the final video with audio
+1. Querying your Stash database for scene markers -- by **performer**, **studio**, **search query**, and/or **marker tag(s)**
+2. Importing those scenes into ClipMash
+3. Uploading an audio track (or picking a random one from your `audio_tracks/` folder)
+4. Having ClipMash render a compilation with clips matched to the song duration
+5. Copying the finished video to your output directory
 
-The primary pipeline uses **ClipMash** for rendering. ClipMash must be running.
-Videos are imported into ClipMash directly from Stash (by scene ID), so ClipMash
-pulls the files itself -- no manual path configuration needed.
-
-A secondary **built-in pipeline** exists (`extract-clips` + `generate` commands) that
-extracts clips via FFmpeg and composes a three-panel layout locally, but the `create`
-and `full-pipeline` commands always route through ClipMash.
+**ClipMash** handles the rendering. It must be running for all video creation commands.
 
 ## Quick Start
 
@@ -29,21 +23,44 @@ pip install -r requirements.txt
 cp .env.example .env
 # Edit .env with your Stash API key
 
-# Simplest: search by performer name, picks random audio automatically
+# Search by performer name (picks random audio automatically)
 python -m pmv_creator create --search "Mia Malkova"
 
 # Search by studio
 python -m pmv_creator create -s "Brazzers" -a mysong.mp3
 
-# Search + tag filter (only blowjob markers from matching performer)
+# Filter by performer + tag
 python -m pmv_creator create blowjob --search "Mia Malkova"
 
 # Tags only
 python -m pmv_creator create action dance cumshot
 
 # Full control
-python -m pmv_creator create action -a song.m4a -o output.mp4 -n 100 -b 8
+python -m pmv_creator create action -a song.m4a -o output.mp4 -n 100
 ```
+
+## Web UI
+
+A web interface is also available for queue-based PMV creation:
+
+```bash
+python -m pmv_creator.web
+# Open http://localhost:5889
+```
+
+The web UI supports:
+- Filtering by performer, studio, search query, or tags
+- Audio track selection from your `audio_tracks/` directory (or random)
+- Job queue with progress tracking and logs
+- Persistent settings (Stash URL, API key, directories)
+
+### Docker
+
+```bash
+docker-compose up -d
+```
+
+This starts both the web UI and ClipMash containers.
 
 ## Installation
 
@@ -52,7 +69,7 @@ python -m pmv_creator create action -a song.m4a -o output.mp4 -n 100 -b 8
 - Python 3.9+
 - FFmpeg (must be in PATH or configured in .env)
 - A running Stash instance with scene markers
-- ClipMash (required -- must be running at http://localhost:5174)
+- ClipMash (must be running at http://localhost:5174)
 
 ### Setup
 
@@ -100,7 +117,7 @@ BEATS_PER_CLIP=4             # Number of beats per clip transition
 VIDEO_WIDTH=1920             # Output video width
 VIDEO_HEIGHT=1080            # Output video height
 
-# ClipMash Configuration (optional)
+# ClipMash Configuration
 CLIPMASH_URL=http://localhost:5174
 ```
 
@@ -155,9 +172,8 @@ filtered to only those matching the tag.
 | `--search` | `-s` | | Free-text search query (performer, studio, scene title, etc.) |
 | `--audio` | `-a` | Random | Path to audio file. If not provided, selects randomly from `audio_tracks/` |
 | `--output` | `-o` | Auto | Output file path. Auto-generates from tags/search and timestamp if not provided |
-| `--clips` | `-n` | 50 | Number of clips to extract from Stash |
+| `--clips` | `-n` | 50 | Number of clips to use |
 | `--beats` | `-b` | 4 | Number of beats per clip transition |
-| `--pattern` | `-p` | random | Clip swap pattern: `random`, `sequential`, `all`, `alternating` |
 
 ### Other Commands
 
@@ -165,44 +181,6 @@ filtered to only those matching the tag.
 ```bash
 python -m pmv_creator list-tags
 python -m pmv_creator list-tags --search "cum"
-```
-
-#### Extract Clips Only
-```bash
-# Single tag
-python -m pmv_creator extract-clips -t action -n 50
-
-# Multiple tags
-python -m pmv_creator extract-clips -t action -t dance -t cumshot -n 100
-```
-
-#### Generate PMV from Existing Clips
-```bash
-python -m pmv_creator generate \
-    --audio song.mp3 \
-    --clips-dir ./clips \
-    --output pmv.mp4 \
-    --beats-per-clip 4 \
-    --pattern random
-```
-
-#### Analyze Audio
-```bash
-python -m pmv_creator analyze-audio song.mp3
-python -m pmv_creator analyze-audio song.mp3 --beats-per-clip 8
-```
-
-#### Download Music
-
-From YouTube:
-```bash
-python -m pmv_creator download-youtube "https://youtube.com/watch?v=..."
-python -m pmv_creator download-youtube "https://youtube.com/playlist?list=..."
-```
-
-From Spotify (via Exportify CSV):
-```bash
-python -m pmv_creator download-spotify playlist.csv
 ```
 
 #### Full Pipeline (Alternative to `create`)
@@ -219,13 +197,66 @@ python -m pmv_creator full-pipeline --search "Brazzers" -t blowjob -a song.mp3
 
 #### Direct ClipMash Script
 ```bash
-# The clipmash_auto.py script can also be run directly
 python pmv_creator/clipmash_auto.py --search "Mia Malkova" --audio song.mp3
 python pmv_creator/clipmash_auto.py --tag Blowjob_AI --audio song.mp3
-python pmv_creator/clipmash_auto.py --search "Brazzers" --tag Blowjob_AI --audio song.mp3 -o my_pmv
+python pmv_creator/clipmash_auto.py --performer "Mia Malkova" --audio song.mp3
+python pmv_creator/clipmash_auto.py --studio "Brazzers" --tag Blowjob_AI --audio song.mp3 -o my_pmv
+```
+
+#### Download Music
+
+From YouTube:
+```bash
+python -m pmv_creator download-youtube "https://youtube.com/watch?v=..."
+python -m pmv_creator download-youtube "https://youtube.com/playlist?list=..."
+```
+
+From Spotify (via Exportify CSV):
+```bash
+python -m pmv_creator download-spotify playlist.csv
+```
+
+#### Analyze Audio
+```bash
+python -m pmv_creator analyze-audio song.mp3
+python -m pmv_creator analyze-audio song.mp3 --beats-per-clip 8
 ```
 
 ## Architecture
+
+### How It Works
+
+```
+INPUT: Performer/studio/search/tags + audio file (or random)
+  |
+  v
+STASH QUERY (GraphQL)
+  |  --performer / --studio -> findScenes filtered by performer/studio ID
+  |  --search -> findScenes with free-text query
+  |  --tag    -> findSceneMarkers filtered by tag ID
+  |  Combined -> search finds scenes, then filter markers by tag
+  |
+  v
+IMPORT TO CLIPMASH
+  |  Push Stash credentials to ClipMash
+  |  Import scenes by Stash scene ID (ClipMash pulls files from Stash)
+  |  Fall back to local file import for .mp4 files if Stash import fails
+  |  Create markers in ClipMash from Stash markers
+  |  Select diverse markers (no back-to-back clips from the same video)
+  |
+  v
+UPLOAD SONG + BEAT DETECTION
+  |  Upload audio to ClipMash
+  |  ClipMash detects beats automatically
+  |
+  v
+CLIPMASH RENDER
+  |  Generate clips matched to song duration
+  |  Render final video with audio overlay
+  |
+  v
+OUTPUT: PMV video file (MP4, 1920x1080)
+```
 
 ### Project Structure
 
@@ -234,372 +265,78 @@ pmv_creator/
 ├── __init__.py
 ├── __main__.py           # Module entry point
 ├── main.py               # CLI commands (Click framework)
-├── config.py             # Configuration management
-├── clipmash_auto.py      # ClipMash automation (optional)
+├── config.py             # Configuration management (.env loading)
+├── clipmash_auto.py      # ClipMash automation (main rendering pipeline)
+├── web.py                # Web UI with job queue
 ├── stash/                # Stash API integration
-│   ├── __init__.py
 │   ├── client.py         # GraphQL API client
 │   ├── queries.py        # GraphQL query definitions
-│   └── clip_extractor.py # Extract clips from scenes
-├── pmv/                  # PMV generation core
-│   ├── __init__.py
+│   └── clip_extractor.py # Extract clips from scenes via FFmpeg
+├── pmv/                  # Local PMV generation (alternative pipeline)
 │   ├── beat_detector.py  # Audio beat analysis (librosa)
 │   ├── timeline.py       # Map beats to clips
-│   ├── compositor.py     # Three-panel layout composition
-│   └── renderer.py       # Final video output
+│   ├── compositor.py     # Video layout composition
+│   └── renderer.py       # Final video rendering
 ├── music/                # Audio track management
-│   ├── __init__.py
 │   ├── youtube_downloader.py  # YouTube downloads
 │   └── spotify_importer.py    # Spotify playlist imports
 └── utils/
-    ├── __init__.py
     └── ffmpeg.py         # FFmpeg command wrappers
-```
-
-### Data Flow (create / full-pipeline)
-
-Both `create` and `full-pipeline` always use the ClipMash pipeline.
-
-```
-INPUT: Search query and/or marker tag(s) + audio file (or random)
-  │
-  ▼
-STASH QUERY (GraphQL)
-  │  --search → findScenes with FindFilterType.q
-  │     Searches scene titles, performer names, studio names
-  │     Collects scene_markers from matching scenes
-  │  --tag   → findSceneMarkers filtered by tag IDs
-  │  Both    → search finds scenes, then filter markers by tag
-  │
-  ▼
-IMPORT TO CLIPMASH (type: "stash")
-  │  Push Stash credentials to ClipMash
-  │  Batch-import scenes by Stash scene ID
-  │  ClipMash pulls files directly from Stash
-  │  Create markers in ClipMash from Stash markers
-  │  Select diverse markers (no back-to-back same video)
-  │
-  ▼
-UPLOAD SONG + BEAT DETECTION (ClipMash)
-  │  Upload audio to ClipMash
-  │  ClipMash detects beats automatically
-  │
-  ▼
-CLIPMASH RENDER
-  │  ClipMash generates clips matched to song duration
-  │  Renders final video with audio
-  │
-  ▼
-OUTPUT: Final PMV video file (MP4, 1920x1080)
-```
-
-### Data Flow (Built-in Pipeline: extract-clips + generate)
-
-The `extract-clips` and `generate` commands use a local FFmpeg-based pipeline
-with a three-panel layout. These are lower-level commands for manual control.
-
-```
-INPUT: Marker tags + audio file
-  │
-  ▼
-STASH QUERY (GraphQL findSceneMarkers filtered by tag IDs)
-  │
-  ▼
-CLIP EXTRACTION (FFmpeg)
-  │  Extract video segment per marker
-  │  Resize/crop to 640x1080 panel size
-  │
-  ▼
-BEAT DETECTION (librosa)
-  │  Detect beat positions, estimate BPM
-  │  Group beats into intervals (e.g., every 4 beats)
-  │
-  ▼
-TIMELINE BUILDING
-  │  Assign clips to 3 panels per beat interval
-  │  Swap panels based on pattern (random/sequential/all/alternating)
-  │
-  ▼
-COMPOSITION + RENDER (FFmpeg)
-  │  Stack 3 panels horizontally (hstack filter)
-  │  Concatenate all segments, add audio
-  │
-  ▼
-OUTPUT: Final PMV video file (MP4, 1920x1080, three-panel layout)
 ```
 
 ## Core Concepts
 
 ### Scene Markers
 
-Scene markers are time-stamped tags within video scenes in Stash. They mark specific segments of video content.
-
-**Marker Structure:**
-```python
-SceneMarker:
-    id: str                    # Unique identifier
-    title: str                 # Optional description
-    seconds: float             # Start time in seconds
-    end_seconds: float         # End time in seconds (optional)
-    primary_tag: Tag           # Main category tag
-    tags: List[Tag]            # Additional tags
-    scene: Scene               # Parent scene with file info
-```
+Scene markers are time-stamped tags within video scenes in Stash. They mark specific segments of video content (e.g., a 30-second blowjob segment starting at 5:20).
 
 When you run `create action cumshot`, the system queries Stash for all markers where the `primary_tag` matches either "action" OR "cumshot".
 
-### Search Query
+### Search vs Performer/Studio vs Tags
 
-The `--search` flag uses Stash's GraphQL `FindFilterType.q` parameter, which performs
-free-text search across multiple indexed fields:
+| Method | Flag | Precision | How it works |
+|--------|------|-----------|-------------|
+| Performer | `--performer` | Exact | Looks up performer ID, filters scenes by that ID |
+| Studio | `--studio` | Exact | Looks up studio ID, filters scenes by that ID |
+| Search | `--search` | Broad | Free-text search across titles, performers, studios |
+| Tags | positional | Exact | Filters markers by primary tag name |
 
-- **Scene titles** - matches against scene title text
-- **Performer names** - matches against performer names in scenes
-- **Studio names** - matches against studio names
-- **Scene codes** - matches against product codes
-- **Other indexed fields** - any metadata Stash indexes
+These can be combined: `create blowjob --performer "Mia Malkova"` finds blowjob-tagged markers from Mia Malkova's scenes.
 
-When both `--search` and tags are provided, the search finds matching scenes first,
-then only markers with a matching `primary_tag` are used. This lets you do things like
-"blowjob scenes by Mia Malkova" (`create blowjob --search "Mia Malkova"`).
+### Clip Diversity
 
-### Beat Intervals
-
-The beat detector analyzes audio to find beat positions, then groups them into intervals:
-
-```
-Audio timeline:
-|--beat--|--beat--|--beat--|--beat--|--beat--|--beat--|--beat--|--beat--|
-   0.5s     1.0s     1.5s     2.0s     2.5s     3.0s     3.5s     4.0s
-
-With beats_per_clip=4:
-|<-------- Interval 1 -------->|<-------- Interval 2 -------->|
-         0.5s - 2.5s                    2.5s - 4.5s
-
-Each interval = one clip transition
-```
-
-### Swap Patterns
-
-Controls how clips rotate through the three panels:
-
-| Pattern | Behavior |
-|---------|----------|
-| `random` | Random panel(s) swap each interval |
-| `sequential` | Cycle through panels in order (left→center→right) |
-| `all` | All three panels swap simultaneously |
-| `alternating` | Alternate between swapping outer panels (0,2) and center (1) |
-
-### Three-Panel Layout
-
-The output video is a 1920x1080 composition with three vertical panels:
-
-```
-┌──────────────────────────────────────────────────────────┐
-│                      1920 x 1080                          │
-├──────────────┬──────────────┬──────────────┐             │
-│              │              │              │             │
-│    Panel 0   │    Panel 1   │    Panel 2   │             │
-│   (Left)     │   (Center)   │   (Right)    │   1080px    │
-│   640x1080   │   640x1080   │   640x1080   │             │
-│              │              │              │             │
-│              │              │              │             │
-└──────────────┴──────────────┴──────────────┘             │
-       640px         640px         640px                    │
-└──────────────────────────────────────────────────────────┘
-```
-
-Each source clip is scaled/cropped to fit 640x1080, then the three panels are stacked horizontally.
-
-## API Reference
-
-### Stash Client
-
-```python
-from pmv_creator.stash import StashClient
-
-client = StashClient(url="http://localhost:9999", api_key="your_key")
-
-# Test connection
-client.test_connection()  # Returns True/False
-
-# Find tags
-tags = client.find_tags(search="cum", limit=100)
-
-# Find scene markers by tag
-markers = client.find_scene_markers(tag_names=["action", "cumshot"], limit=100)
-
-# Find all markers with pagination
-all_markers = client.find_all_scene_markers(tag_names=["action"], max_results=500)
-```
-
-### Clip Extractor
-
-```python
-from pmv_creator.stash import ClipExtractor
-
-extractor = ClipExtractor(
-    output_dir=Path("./clips"),
-    ffmpeg_path="ffmpeg",
-    target_width=640,
-    target_height=1080,
-    default_duration=4.0,
-)
-
-# Extract from a single marker
-clip = extractor.extract_from_marker(marker, duration_override=5.0)
-
-# Extract from multiple markers
-clips = extractor.extract_from_markers(markers, max_clips=50)
-
-# Extract random selection
-clips = extractor.extract_random_clips(markers, count=50)
-```
-
-### Beat Detector
-
-```python
-from pmv_creator.pmv import BeatDetector
-
-detector = BeatDetector(hop_length=512)
-
-# Detect beats
-beat_info = detector.detect_beats(Path("song.mp3"))
-print(f"Tempo: {beat_info.tempo} BPM")
-print(f"Beats: {beat_info.beat_count}")
-print(f"Duration: {beat_info.duration}s")
-
-# Get beat intervals
-intervals = detector.get_beat_intervals(beat_info, beats_per_interval=4)
-```
-
-### Timeline Builder
-
-```python
-from pmv_creator.pmv import TimelineBuilder
-from pmv_creator.pmv.timeline import SwapPattern
-
-builder = TimelineBuilder(
-    clips=[Path("clip1.mp4"), Path("clip2.mp4"), ...],
-    swap_pattern=SwapPattern.RANDOM,
-    panels_to_swap=1,
-)
-
-# Build from beat intervals
-timeline = builder.build_timeline(intervals, audio_path=Path("song.mp3"))
-
-# Or build directly from audio
-timeline = builder.build_from_audio(Path("song.mp3"), beats_per_clip=4)
-```
-
-### PMV Renderer
-
-```python
-from pmv_creator.pmv import PMVRenderer
-
-renderer = PMVRenderer(
-    ffmpeg_path="ffmpeg",
-    temp_dir=Path("./temp"),
-    keep_temp_files=False,
-)
-
-# Render full PMV
-output = renderer.render(
-    timeline,
-    output_path=Path("output.mp4"),
-    progress_callback=lambda p: print(f"{p.phase}: {p.percent:.1f}%"),
-)
-
-# Render preview (first 10 segments)
-preview = renderer.render_preview(timeline, Path("preview.mp4"), max_segments=10)
-```
-
-### ClipMash Automation
-
-```python
-from pmv_creator.clipmash_auto import ClipMashAuto
-
-auto = ClipMashAuto(
-    clipmash_url="http://localhost:5174",
-    stash_url="http://localhost:9999",
-    stash_api_key="your_key",
-)
-
-# Search for markers by performer/studio/title
-markers = auto.get_markers_by_search("Mia Malkova", limit=100)
-
-# Get markers by tag (original method)
-markers = auto.get_markers_by_tag("Blowjob_AI", limit=100)
-
-# Full compilation with search
-result = auto.create_compilation(
-    search_query="Mia Malkova",
-    audio_path="song.mp3",
-    output_name="mia_pmv",
-    clip_count=50,
-)
-
-# Full compilation with search + tag filter
-result = auto.create_compilation(
-    search_query="Mia Malkova",
-    marker_tags=["Blowjob_AI"],
-    audio_path="song.mp3",
-    output_name="mia_bj_pmv",
-    clip_count=50,
-)
-
-# Multiple tags (OR'd together)
-result = auto.create_compilation(
-    marker_tags=["Blowjob_AI", "Cumshot"],
-    audio_path="song.mp3",
-    output_name="multi_tag_pmv",
-    clip_count=50,
-)
-```
+The tool ensures variety in the output by:
+- Requesting 5x more markers than needed to account for import failures
+- Shuffling markers randomly
+- Selecting clips so no two consecutive clips come from the same video
+- Distributing clips across as many different source videos as possible
 
 ## Troubleshooting
 
 ### Common Issues
 
-**"No markers found with tags"**
-- Check that your tag names match exactly (case-insensitive)
-- Use `list-tags` to see available tags and their marker counts
+**"No markers found"**
+- Check that your tag names match (case-insensitive)
+- Use `list-tags` to see available tags and their counts
 - Ensure markers exist in Stash with those tags
 
 **"Could not connect to Stash"**
-- Verify STASH_URL in .env is correct
+- Verify `STASH_URL` in `.env` is correct
 - Check that Stash is running
 - Verify API key is valid
 
 **"ClipMash is not running"**
-- ClipMash must be running for all `create` and `full-pipeline` commands
-- Start it before running the command
-- Default URL: `http://localhost:5174`
+- ClipMash must be running for all video creation commands
+- Default URL: http://localhost:5174
 
-**"ClipMash import failed" or "Imported 0 videos"**
-- The tool pushes Stash credentials to ClipMash automatically, but ensure
-  your `STASH_API_KEY` in `.env` is valid
-- ClipMash imports videos from Stash by scene ID (`type: "stash"`)
-- If Stash import fails, the tool falls back to importing by directory path
+**"Imported 0 videos"**
+- The tool pushes Stash credentials to ClipMash automatically
+- Ensure your `STASH_API_KEY` in `.env` is valid
+- If Stash import fails, the tool falls back to local file path import
 
 **"No audio files found"**
-- Add audio files (.mp3, .m4a, .wav, .flac, .ogg) to `audio_tracks/` folder
-- Or specify audio with `--audio` option
-
-**FFmpeg errors**
-- Ensure FFmpeg is installed and in PATH
-- Or set FFMPEG_PATH in .env to full path
-
-**Beat detection fails**
-- Install librosa: `pip install librosa`
-- Ensure audio file is not corrupted
-
-### Performance Tips
-
-- Extract more clips than needed (`-n 100`) for better variety
-- Use `--beats 8` for slower transitions
-- Use SSD for clips/temp directories
-- Close other applications during rendering
+- Add audio files (.mp3, .m4a, .wav, .flac, .ogg) to `audio_tracks/`
+- Or specify audio with `--audio`
 
 ## License
 
