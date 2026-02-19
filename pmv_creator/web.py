@@ -1,12 +1,15 @@
-"""Simple web interface for PMV Creator."""
+"""Simple web interface for PMV Creator with job queue support."""
 
 import json
 import os
 import sys
 import threading
 import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List, Dict, Any
 
 from flask import Flask, jsonify, render_template_string, request
 
@@ -69,14 +72,300 @@ def get_audio_files(audio_dir: str) -> list:
     return files
 
 
-# Current job state
-current_job = {
-    "status": "idle",  # idle, running, completed, failed
-    "message": "",
-    "progress": 0,
-    "result": None,
-}
-job_lock = threading.Lock()
+@dataclass
+class Job:
+    """Represents a PMV creation job."""
+    id: str
+    params: Dict[str, Any]
+    status: str = "queued"  # queued, running, completed, failed
+    message: str = "Waiting in queue..."
+    progress: int = 0
+    step: str = "queued"
+    result: Optional[str] = None
+    created_at: float = field(default_factory=time.time)
+    started_at: Optional[float] = None
+    finished_at: Optional[float] = None
+    logs: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        """Convert to dictionary for JSON serialization."""
+        return {
+            "id": self.id,
+            "params": self.params,
+            "status": self.status,
+            "message": self.message,
+            "progress": self.progress,
+            "step": self.step,
+            "result": self.result,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "logs": self.logs[-50:],  # Last 50 log entries
+            "description": self._get_description(),
+        }
+
+    def _get_description(self) -> str:
+        """Get a human-readable description of the job."""
+        p = self.params
+        if p.get("performer"):
+            return f"Performer: {p['performer']}"
+        elif p.get("studio"):
+            return f"Studio: {p['studio']}"
+        elif p.get("search"):
+            return f"Search: {p['search']}"
+        elif p.get("tags"):
+            return f"Tags: {p['tags']}"
+        return "PMV Job"
+
+    def log(self, message: str):
+        """Add a log entry."""
+        timestamp = time.strftime("%H:%M:%S")
+        self.logs.append(f"[{timestamp}] {message}")
+
+
+class JobManager:
+    """Manages the job queue and execution."""
+
+    def __init__(self):
+        self.queue: deque[Job] = deque()
+        self.current: Optional[Job] = None
+        self.history: List[Job] = []
+        self.lock = threading.Lock()
+        self.worker_thread: Optional[threading.Thread] = None
+        self._running = True
+
+    def add_job(self, params: dict) -> Job:
+        """Add a new job to the queue."""
+        job = Job(
+            id=str(uuid.uuid4())[:8],
+            params=params,
+        )
+        with self.lock:
+            self.queue.append(job)
+            queue_pos = len(self.queue)
+
+        job.message = f"Queued (position {queue_pos})"
+        job.log(f"Job created - {job._get_description()}")
+
+        self._ensure_worker()
+        return job
+
+    def get_job(self, job_id: str) -> Optional[Job]:
+        """Get a job by ID."""
+        with self.lock:
+            if self.current and self.current.id == job_id:
+                return self.current
+            for job in self.queue:
+                if job.id == job_id:
+                    return job
+            for job in self.history:
+                if job.id == job_id:
+                    return job
+        return None
+
+    def cancel_job(self, job_id: str) -> bool:
+        """Cancel a queued job (cannot cancel running job)."""
+        with self.lock:
+            for i, job in enumerate(self.queue):
+                if job.id == job_id:
+                    self.queue.remove(job)
+                    job.status = "cancelled"
+                    job.message = "Cancelled by user"
+                    job.log("Job cancelled")
+                    self.history.append(job)
+                    return True
+        return False
+
+    def get_status(self) -> dict:
+        """Get current queue status."""
+        with self.lock:
+            return {
+                "current": self.current.to_dict() if self.current else None,
+                "queue": [j.to_dict() for j in self.queue],
+                "history": [j.to_dict() for j in reversed(self.history[-10:])],
+            }
+
+    def _ensure_worker(self):
+        """Ensure worker thread is running."""
+        if self.worker_thread is None or not self.worker_thread.is_alive():
+            self.worker_thread = threading.Thread(target=self._worker, daemon=True)
+            self.worker_thread.start()
+
+    def _worker(self):
+        """Worker thread that processes jobs from the queue."""
+        while self._running:
+            job = None
+            with self.lock:
+                if self.queue:
+                    job = self.queue.popleft()
+                    self.current = job
+                    # Update queue positions for remaining jobs
+                    for i, j in enumerate(self.queue):
+                        j.message = f"Queued (position {i + 1})"
+
+            if job:
+                job.status = "running"
+                job.started_at = time.time()
+                job.message = "Starting..."
+                job.log("Job started")
+
+                try:
+                    self._run_job(job)
+                except Exception as e:
+                    import traceback
+                    traceback.print_exc()
+                    job.status = "failed"
+                    job.message = f"Error: {str(e)}"
+                    job.log(f"ERROR: {str(e)}")
+                finally:
+                    job.finished_at = time.time()
+                    with self.lock:
+                        self.current = None
+                        self.history.append(job)
+                        # Keep only last 10 in history
+                        if len(self.history) > 10:
+                            self.history = self.history[-10:]
+            else:
+                time.sleep(0.5)  # Wait for new jobs
+
+    def _run_job(self, job: Job):
+        """Execute a single job."""
+        settings = load_settings()
+        params = job.params
+
+        job.step = "init"
+        job.progress = 5
+        job.message = "Initializing..."
+        job.log("Loading settings...")
+
+        auto = ClipMashAuto(
+            clipmash_url=settings.get("clipmash_url", "http://localhost:5174"),
+            stash_url=settings.get("stash_url", "http://localhost:9999"),
+            stash_api_key=settings.get("stash_api_key", ""),
+        )
+
+        job.step = "health_check"
+        job.progress = 8
+        job.message = "Checking ClipMash connection..."
+        job.log("Checking ClipMash health...")
+
+        if not auto.check_health():
+            job.status = "failed"
+            job.message = "ClipMash is not running"
+            job.log("ERROR: ClipMash health check failed")
+            return
+
+        job.log("ClipMash is healthy")
+        job.progress = 10
+        job.message = "Configuring Stash connection..."
+        auto.ensure_stash_config()
+        job.log("Stash credentials configured")
+
+        # Determine search term for filename
+        if params.get("performer"):
+            search_term = params["performer"]
+        elif params.get("studio"):
+            search_term = params["studio"]
+        elif params.get("search"):
+            search_term = params["search"]
+        elif params.get("tags"):
+            tags = params["tags"]
+            if isinstance(tags, list):
+                search_term = "_".join(tags[:3])
+            else:
+                search_term = tags.split(",")[0].strip()
+        else:
+            search_term = "compilation"
+
+        output_dir = params.get("output_dir") or settings.get("output_dir", "")
+        output_name = generate_output_filename(output_dir, search_term)
+        job.log(f"Output filename: {output_name}")
+
+        job.step = "fetching_markers"
+        job.progress = 15
+        job.message = "Fetching markers from Stash..."
+        job.log("Querying Stash for markers...")
+
+        # Parse tags
+        tags = params.get("tags", "")
+        if isinstance(tags, list):
+            tag_list = [t.strip() for t in tags if t.strip()]
+        elif isinstance(tags, str):
+            tag_list = [t.strip() for t in tags.split(",") if t.strip()]
+        else:
+            tag_list = []
+
+        def update_progress(step: str, progress: int, message: str):
+            """Callback to update job progress."""
+            job.step = step
+            job.progress = progress
+            job.message = message
+            job.log(message)
+
+        result = auto.create_compilation(
+            marker_tags=tag_list if tag_list else None,
+            audio_path=params.get("audio", ""),
+            output_name=output_name,
+            clip_count=params.get("clip_count") or 100,
+            search_query=params.get("search") or None,
+            performer=params.get("performer") or None,
+            studio=params.get("studio") or None,
+            progress_callback=update_progress,
+        )
+
+        if not result:
+            job.status = "failed"
+            job.message = "Failed to create compilation (unknown error)"
+            job.log("ERROR: create_compilation returned None")
+            return
+
+        if isinstance(result, dict) and result.get("status") == "failed":
+            error_msg = result.get("error", "Unknown error")
+            job.status = "failed"
+            job.message = error_msg
+            job.log(f"ERROR: {error_msg}")
+            return
+
+        if isinstance(result, dict) and result.get("status") == "completed":
+            filename = result.get("filename", output_name)
+            dest_path = Path(output_dir) / filename
+
+            job.step = "copying"
+            job.progress = 95
+            job.message = "Copying video to output directory..."
+            job.log(f"Copying to {dest_path}...")
+
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+            if auto.download_finished_video(filename, str(dest_path)):
+                clips_deleted = auto.cleanup_clips_directory()
+                auto.cleanup_finished_video(filename)
+                music_deleted = auto.cleanup_old_music(keep_recent=5)
+
+                job.log(f"Cleanup: {clips_deleted} clips, {music_deleted} old songs removed")
+
+                job.step = "done"
+                job.status = "completed"
+                job.progress = 100
+                job.message = f"Done! Saved to: {dest_path}"
+                job.result = str(dest_path)
+                job.log(f"SUCCESS: Video saved to {dest_path}")
+            else:
+                # Try fallback path
+                clipmash_path = Path(f"/clipmash-data/cache/videos/finished/{filename}")
+                if clipmash_path.exists():
+                    import shutil
+                    shutil.copy2(clipmash_path, dest_path)
+                    job.step = "done"
+                    job.status = "completed"
+                    job.progress = 100
+                    job.message = f"Done! Saved to: {dest_path}"
+                    job.result = str(dest_path)
+                    job.log(f"SUCCESS: Video saved to {dest_path} (fallback path)")
+                else:
+                    job.status = "failed"
+                    job.message = f"Failed to copy video: {filename}"
+                    job.log(f"ERROR: Could not find finished video at {clipmash_path}")
 
 
 def generate_output_filename(output_dir: str, search_term: str) -> str:
@@ -84,7 +373,6 @@ def generate_output_filename(output_dir: str, search_term: str) -> str:
     import re
     from datetime import datetime
 
-    # Clean search term for filename
     clean_term = re.sub(r'[^\w\s-]', '', search_term).strip()
     clean_term = re.sub(r'[\s]+', '_', clean_term)[:30]
 
@@ -94,13 +382,11 @@ def generate_output_filename(output_dir: str, search_term: str) -> str:
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
 
-    # Check for existing files with same base name
     existing = list(output_path.glob(f"{base_name}*.mp4"))
 
     if not existing:
         return f"{base_name}.mp4"
 
-    # Find highest number suffix
     max_num = 0
     pattern = re.compile(rf"{re.escape(base_name)}(?:\((\d+)\))?\.mp4$")
     for f in existing:
@@ -112,182 +398,8 @@ def generate_output_filename(output_dir: str, search_term: str) -> str:
     return f"{base_name}({max_num + 1}).mp4"
 
 
-def run_compilation(
-    performer: Optional[str],
-    studio: Optional[str],
-    search: Optional[str],
-    tags: list,
-    audio_path: str,
-    output_dir: str,
-    clip_count: Optional[int],
-    settings: dict,
-):
-    """Run the compilation in a background thread."""
-    global current_job
-
-    try:
-        with job_lock:
-            current_job = {
-                "status": "running",
-                "message": "Initializing...",
-                "progress": 5,
-                "result": None,
-                "step": "init",
-            }
-
-        auto = ClipMashAuto(
-            clipmash_url=settings.get("clipmash_url", "http://localhost:5174"),
-            stash_url=settings.get("stash_url", "http://localhost:9999"),
-            stash_api_key=settings.get("stash_api_key", ""),
-        )
-
-        with job_lock:
-            current_job["message"] = "Checking ClipMash connection..."
-            current_job["progress"] = 8
-            current_job["step"] = "health_check"
-
-        if not auto.check_health():
-            with job_lock:
-                current_job = {
-                    "status": "failed",
-                    "message": "ClipMash is not running. Start it first.",
-                    "progress": 0,
-                    "result": None,
-                    "step": "failed",
-                }
-            return
-
-        with job_lock:
-            current_job["message"] = "Configuring Stash connection..."
-            current_job["progress"] = 10
-
-        # Push Stash config to ClipMash
-        auto.ensure_stash_config()
-
-        # Determine search term for filename
-        if performer:
-            search_term = performer
-        elif studio:
-            search_term = studio
-        elif search:
-            search_term = search
-        elif tags:
-            search_term = "_".join(tags[:3])
-        else:
-            search_term = "compilation"
-
-        # Generate output filename
-        output_name = generate_output_filename(output_dir, search_term)
-
-        with job_lock:
-            current_job["message"] = f"Fetching markers from Stash..."
-            current_job["progress"] = 15
-            current_job["step"] = "fetching_markers"
-
-        def update_progress(step: str, progress: int, message: str):
-            """Callback to update job progress during compilation."""
-            with job_lock:
-                current_job["step"] = step
-                current_job["progress"] = progress
-                current_job["message"] = message
-
-        result = auto.create_compilation(
-            marker_tags=tags if tags else None,
-            audio_path=audio_path,
-            output_name=output_name,
-            clip_count=clip_count if clip_count else 100,
-            search_query=search if search else None,
-            performer=performer if performer else None,
-            studio=studio if studio else None,
-            progress_callback=update_progress,
-        )
-
-        if result and isinstance(result, dict) and result.get("status") == "completed":
-            # Copy video from ClipMash container to output directory
-            filename = result.get("filename", output_name)
-            dest_path = Path(output_dir) / filename
-
-            with job_lock:
-                current_job["message"] = f"Copying video to output directory..."
-                current_job["progress"] = 95
-                current_job["step"] = "copying"
-
-            # Ensure output directory exists
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-
-            # Copy from ClipMash container
-            if auto.download_finished_video(filename, str(dest_path)):
-                # Clean up temporary files
-                clips_deleted = auto.cleanup_clips_directory()
-                auto.cleanup_finished_video(filename)
-                music_deleted = auto.cleanup_old_music(keep_recent=5)
-
-                cleanup_msg = ""
-                if clips_deleted > 0 or music_deleted > 0:
-                    cleanup_msg = f" (cleaned {clips_deleted} clips, {music_deleted} old songs)"
-
-                with job_lock:
-                    current_job = {
-                        "status": "completed",
-                        "message": f"Done! Video saved to: {dest_path}{cleanup_msg}",
-                        "progress": 100,
-                        "result": str(dest_path),
-                        "step": "done",
-                    }
-            else:
-                # Fallback: try direct path if volumes are shared
-                clipmash_path = Path(f"/app/data/cache/videos/finished/{filename}")
-                if clipmash_path.exists():
-                    import shutil
-                    shutil.copy2(clipmash_path, dest_path)
-                    with job_lock:
-                        current_job = {
-                            "status": "completed",
-                            "message": f"Done! Video saved to: {dest_path}",
-                            "progress": 100,
-                            "result": str(dest_path),
-                            "step": "done",
-                        }
-                else:
-                    with job_lock:
-                        current_job = {
-                            "status": "failed",
-                            "message": f"Render completed but failed to copy video. File: {filename}",
-                            "progress": 0,
-                            "result": None,
-                            "step": "failed",
-                        }
-        elif result:
-            # Old-style string result (shouldn't happen with updated code)
-            with job_lock:
-                current_job = {
-                    "status": "completed",
-                    "message": f"Done! Video: {result}",
-                    "progress": 100,
-                    "result": str(result),
-                    "step": "done",
-                }
-        else:
-            with job_lock:
-                current_job = {
-                    "status": "failed",
-                    "message": "Failed to create compilation",
-                    "progress": 0,
-                    "result": None,
-                    "step": "failed",
-                }
-
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        with job_lock:
-            current_job = {
-                "status": "failed",
-                "message": f"Error: {str(e)}",
-                "progress": 0,
-                "result": None,
-                "step": "failed",
-            }
+# Global job manager
+job_manager = JobManager()
 
 
 HTML_TEMPLATE = """
@@ -301,7 +413,7 @@ HTML_TEMPLATE = """
         * { box-sizing: border-box; }
         body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            max-width: 800px;
+            max-width: 900px;
             margin: 0 auto;
             padding: 20px;
             background: #1a1a2e;
@@ -368,19 +480,65 @@ HTML_TEMPLATE = """
             color: #eee;
         }
         .btn-secondary:hover { background: #444; }
-        .status {
-            padding: 15px;
-            border-radius: 4px;
-            margin-top: 20px;
+        .btn-small {
+            padding: 6px 12px;
+            font-size: 12px;
         }
-        .status.idle { background: #333; }
-        .status.running { background: #1e3a5f; }
-        .status.completed { background: #1e5f3a; }
-        .status.failed { background: #5f1e1e; }
+        .btn-danger {
+            background: #dc3545;
+            color: #fff;
+        }
+        .btn-danger:hover { background: #c82333; }
+
+        /* Job Cards */
+        .job-card {
+            background: #0f0f23;
+            border-radius: 6px;
+            padding: 15px;
+            margin-bottom: 10px;
+            border-left: 4px solid #333;
+        }
+        .job-card.running { border-left-color: #00d4ff; }
+        .job-card.completed { border-left-color: #28a745; }
+        .job-card.failed { border-left-color: #dc3545; }
+        .job-card.queued { border-left-color: #ffc107; }
+
+        .job-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 8px;
+        }
+        .job-id {
+            font-family: monospace;
+            color: #888;
+            font-size: 0.85em;
+        }
+        .job-status {
+            padding: 3px 8px;
+            border-radius: 3px;
+            font-size: 0.75em;
+            font-weight: bold;
+            text-transform: uppercase;
+        }
+        .job-status.running { background: #1e3a5f; color: #00d4ff; }
+        .job-status.completed { background: #1e5f3a; color: #28a745; }
+        .job-status.failed { background: #5f1e1e; color: #dc3545; }
+        .job-status.queued { background: #5f5f1e; color: #ffc107; }
+
+        .job-description {
+            font-size: 1em;
+            margin-bottom: 8px;
+        }
+        .job-message {
+            font-size: 0.9em;
+            color: #aaa;
+        }
+
         .progress-bar {
-            height: 8px;
+            height: 6px;
             background: #333;
-            border-radius: 4px;
+            border-radius: 3px;
             margin-top: 10px;
             overflow: hidden;
         }
@@ -389,11 +547,7 @@ HTML_TEMPLATE = """
             background: linear-gradient(90deg, #00d4ff, #00ff88);
             transition: width 0.3s ease;
         }
-        .status-detail {
-            font-size: 0.85em;
-            color: #888;
-            margin-top: 8px;
-        }
+
         .step-indicator {
             display: flex;
             gap: 5px;
@@ -401,9 +555,9 @@ HTML_TEMPLATE = """
             flex-wrap: wrap;
         }
         .step {
-            padding: 4px 8px;
+            padding: 3px 6px;
             border-radius: 3px;
-            font-size: 0.75em;
+            font-size: 0.7em;
             background: #333;
             color: #666;
         }
@@ -415,6 +569,29 @@ HTML_TEMPLATE = """
             background: #1e5f3a;
             color: #00ff88;
         }
+
+        /* Logs */
+        .job-logs {
+            margin-top: 10px;
+            max-height: 150px;
+            overflow-y: auto;
+            background: #0a0a15;
+            border-radius: 4px;
+            padding: 10px;
+            font-family: monospace;
+            font-size: 0.8em;
+            color: #888;
+        }
+        .job-logs div {
+            margin-bottom: 2px;
+        }
+        .log-toggle {
+            color: #00d4ff;
+            cursor: pointer;
+            font-size: 0.85em;
+            margin-top: 8px;
+        }
+
         .help {
             font-size: 0.85em;
             color: #666;
@@ -437,15 +614,40 @@ HTML_TEMPLATE = """
             width: auto;
             margin: 0;
         }
+
+        .empty-state {
+            text-align: center;
+            color: #666;
+            padding: 20px;
+            font-style: italic;
+        }
+
+        .queue-count {
+            background: #333;
+            color: #aaa;
+            padding: 2px 8px;
+            border-radius: 10px;
+            font-size: 0.8em;
+            margin-left: 10px;
+        }
     </style>
 </head>
 <body>
     <h1>PMV Creator</h1>
     <p class="subtitle">Generate beat-synchronized compilation videos from Stash markers</p>
 
+    <!-- Current Job / Queue Status -->
+    <div class="section" id="queueSection">
+        <h2>Job Status <span class="queue-count" id="queueCount">0 queued</span></h2>
+        <div id="currentJobDisplay"></div>
+        <div id="queuedJobsDisplay"></div>
+        <h3 style="color: #888; font-size: 0.9em; margin-top: 20px;">Recent Jobs</h3>
+        <div id="historyDisplay"></div>
+    </div>
+
     <form id="createForm">
         <div class="section">
-            <h2>Filter Scenes</h2>
+            <h2>Create New PMV</h2>
 
             <div class="filter-type">
                 <label><input type="radio" name="filterType" value="performer" checked> Performer</label>
@@ -483,7 +685,7 @@ HTML_TEMPLATE = """
             <select id="audio" name="audio">
                 <option value="">Loading...</option>
             </select>
-            <button type="button" class="btn-secondary" onclick="refreshAudio()" style="margin-top: -5px; padding: 8px 16px; font-size: 12px;">Refresh List</button>
+            <button type="button" class="btn-secondary btn-small" onclick="refreshAudio()" style="margin-top: -5px;">Refresh List</button>
         </div>
 
         <div class="section">
@@ -508,23 +710,8 @@ HTML_TEMPLATE = """
             </div>
         </div>
 
-        <button type="submit" id="submitBtn">Create PMV</button>
+        <button type="submit" id="submitBtn">Add to Queue</button>
     </form>
-
-    <div id="status" class="status idle">
-        <strong>Status:</strong> <span id="statusText">Ready</span>
-        <div class="progress-bar"><div class="progress-bar-inner" id="progressBar" style="width: 0%"></div></div>
-        <div class="status-detail" id="statusDetail"></div>
-        <div class="step-indicator" id="stepIndicator">
-            <span class="step" data-step="init">Init</span>
-            <span class="step" data-step="health_check">Check</span>
-            <span class="step" data-step="fetching_markers">Markers</span>
-            <span class="step" data-step="importing">Import</span>
-            <span class="step" data-step="rendering">Render</span>
-            <span class="step" data-step="copying">Copy</span>
-            <span class="step" data-step="done">Done</span>
-        </div>
-    </div>
 
     <div class="section" style="margin-top: 20px;">
         <h2>Settings</h2>
@@ -562,8 +749,14 @@ HTML_TEMPLATE = """
                 .then(files => {
                     const select = document.getElementById('audio');
                     select.innerHTML = '';
+                    // Add random option first
+                    const randomOpt = document.createElement('option');
+                    randomOpt.value = 'random';
+                    randomOpt.textContent = '🎲 Random Track';
+                    select.appendChild(randomOpt);
+
                     if (files.length === 0) {
-                        select.innerHTML = '<option value="">No audio files found</option>';
+                        // Keep just the random option
                     } else {
                         files.forEach(f => {
                             const opt = document.createElement('option');
@@ -574,67 +767,125 @@ HTML_TEMPLATE = """
                     }
                 })
                 .catch(e => {
-                    document.getElementById('audio').innerHTML = '<option value="">Error loading audio</option>';
+                    document.getElementById('audio').innerHTML = '<option value="random">🎲 Random Track</option>';
                 });
         }
         refreshAudio();
 
         // Step order for progress tracking
-        const stepOrder = ['init', 'health_check', 'fetching_markers', 'importing', 'rendering', 'copying', 'done'];
+        const stepOrder = ['queued', 'init', 'health_check', 'fetching_markers', 'importing', 'rendering', 'copying', 'done'];
 
-        function updateStepIndicator(currentStep) {
-            const steps = document.querySelectorAll('.step');
+        function renderStepIndicator(currentStep) {
             const currentIndex = stepOrder.indexOf(currentStep);
-
-            steps.forEach((step, idx) => {
-                const stepName = step.dataset.step;
-                const stepIndex = stepOrder.indexOf(stepName);
-
-                step.classList.remove('active', 'done');
-                if (stepIndex < currentIndex) {
-                    step.classList.add('done');
-                } else if (stepIndex === currentIndex) {
-                    step.classList.add('active');
-                }
-            });
+            return stepOrder.slice(1).map((step, idx) => {
+                let cls = 'step';
+                if (idx < currentIndex - 1) cls += ' done';
+                else if (idx === currentIndex - 1) cls += ' active';
+                return `<span class="${cls}">${step}</span>`;
+            }).join('');
         }
 
-        // Poll job status
-        function pollStatus() {
-            fetch('/api/status')
+        function renderJobCard(job, showLogs = false) {
+            const logsHtml = showLogs && job.logs && job.logs.length > 0
+                ? `<div class="job-logs">${job.logs.map(l => `<div>${escapeHtml(l)}</div>`).join('')}</div>`
+                : '';
+
+            const logToggle = job.logs && job.logs.length > 0 && job.status === 'running'
+                ? `<div class="log-toggle" onclick="toggleLogs('${job.id}')">Show logs (${job.logs.length})</div>`
+                : '';
+
+            const cancelBtn = job.status === 'queued'
+                ? `<button class="btn-secondary btn-small btn-danger" onclick="cancelJob('${job.id}')">Cancel</button>`
+                : '';
+
+            const progressBar = job.status === 'running'
+                ? `<div class="progress-bar"><div class="progress-bar-inner" style="width: ${job.progress}%"></div></div>
+                   <div class="step-indicator">${renderStepIndicator(job.step)}</div>`
+                : '';
+
+            return `
+                <div class="job-card ${job.status}">
+                    <div class="job-header">
+                        <span class="job-id">#${job.id}</span>
+                        <span class="job-status ${job.status}">${job.status}</span>
+                    </div>
+                    <div class="job-description">${escapeHtml(job.description)}</div>
+                    <div class="job-message">${escapeHtml(job.message)}</div>
+                    ${progressBar}
+                    ${logToggle}
+                    ${logsHtml}
+                    ${cancelBtn}
+                </div>
+            `;
+        }
+
+        function escapeHtml(text) {
+            if (!text) return '';
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        let showLogsForJob = null;
+
+        function toggleLogs(jobId) {
+            showLogsForJob = showLogsForJob === jobId ? null : jobId;
+            pollQueue();
+        }
+
+        function cancelJob(jobId) {
+            fetch(`/api/job/${jobId}`, { method: 'DELETE' })
                 .then(r => r.json())
-                .then(job => {
-                    const statusDiv = document.getElementById('status');
-                    const statusText = document.getElementById('statusText');
-                    const progressBar = document.getElementById('progressBar');
-                    const statusDetail = document.getElementById('statusDetail');
-                    const submitBtn = document.getElementById('submitBtn');
+                .then(result => {
+                    if (!result.success) {
+                        alert('Could not cancel job: ' + (result.error || 'Unknown error'));
+                    }
+                    pollQueue();
+                });
+        }
 
-                    statusDiv.className = 'status ' + job.status;
-                    statusText.textContent = job.message || job.status;
-                    progressBar.style.width = job.progress + '%';
-                    submitBtn.disabled = job.status === 'running';
+        function pollQueue() {
+            fetch('/api/queue')
+                .then(r => r.json())
+                .then(data => {
+                    const currentDiv = document.getElementById('currentJobDisplay');
+                    const queueDiv = document.getElementById('queuedJobsDisplay');
+                    const historyDiv = document.getElementById('historyDisplay');
+                    const countSpan = document.getElementById('queueCount');
 
-                    // Update step indicator
-                    if (job.step) {
-                        updateStepIndicator(job.step);
+                    // Update queue count
+                    const queueLen = data.queue ? data.queue.length : 0;
+                    countSpan.textContent = queueLen + ' queued';
+
+                    // Current job
+                    if (data.current) {
+                        currentDiv.innerHTML = renderJobCard(data.current, showLogsForJob === data.current.id);
+                    } else {
+                        currentDiv.innerHTML = '<div class="empty-state">No job running</div>';
                     }
 
-                    // Show render progress detail if available
-                    if (job.render_progress) {
-                        const rp = job.render_progress;
-                        statusDetail.textContent = `Rendering: ${rp.finished}/${rp.total} clips (${rp.percent.toFixed(0)}%)`;
-                    } else if (job.status === 'idle') {
-                        statusDetail.textContent = '';
-                    } else if (job.status === 'completed') {
-                        statusDetail.textContent = 'Video generation complete!';
-                    } else if (job.status === 'failed') {
-                        statusDetail.textContent = '';
+                    // Queued jobs
+                    if (data.queue && data.queue.length > 0) {
+                        queueDiv.innerHTML = '<h4 style="color: #ffc107; margin: 15px 0 10px 0; font-size: 0.9em;">Pending</h4>' +
+                            data.queue.map(j => renderJobCard(j)).join('');
+                    } else {
+                        queueDiv.innerHTML = '';
                     }
 
-                    if (job.status === 'running') {
-                        setTimeout(pollStatus, 1500);
+                    // History
+                    if (data.history && data.history.length > 0) {
+                        historyDiv.innerHTML = data.history.map(j => renderJobCard(j)).join('');
+                    } else {
+                        historyDiv.innerHTML = '<div class="empty-state">No recent jobs</div>';
                     }
+
+                    // Continue polling if there's activity
+                    const hasActivity = data.current || (data.queue && data.queue.length > 0);
+                    setTimeout(pollQueue, hasActivity ? 2000 : 5000);
+                })
+                .catch(e => {
+                    console.error('Poll error:', e);
+                    setTimeout(pollQueue, 5000);
                 });
         }
 
@@ -644,7 +895,6 @@ HTML_TEMPLATE = """
 
             const filterType = document.querySelector('input[name="filterType"]:checked').value;
 
-            // Clip count: auto means server calculates based on audio duration
             const clipCountValue = document.getElementById('clipCount').value;
             let clipCount = clipCountValue === 'auto' ? null : parseInt(clipCountValue);
 
@@ -677,7 +927,12 @@ HTML_TEMPLATE = """
                 if (result.error) {
                     alert('Error: ' + result.error);
                 } else {
-                    pollStatus();
+                    // Clear form inputs
+                    document.getElementById('performer').value = '';
+                    document.getElementById('studio').value = '';
+                    document.getElementById('search').value = '';
+                    document.getElementById('tags').value = '';
+                    pollQueue();
                 }
             });
         });
@@ -705,8 +960,8 @@ HTML_TEMPLATE = """
             });
         }
 
-        // Initial status check
-        pollStatus();
+        // Initial poll
+        pollQueue();
     </script>
 </body>
 </html>
@@ -728,28 +983,57 @@ def api_audio():
 
 @app.route("/api/status")
 def api_status():
-    with job_lock:
-        job = current_job.copy()
+    """Legacy status endpoint for backwards compatibility."""
+    status = job_manager.get_status()
 
-    # If job is running and in rendering step, get progress from ClipMash
-    if job.get("status") == "running" and job.get("step") in ["rendering", "importing"]:
-        try:
-            settings = load_settings()
-            auto = ClipMashAuto(
-                clipmash_url=settings.get("clipmash_url", "http://localhost:5174"),
-                stash_url=settings.get("stash_url", "http://localhost:9999"),
-                stash_api_key=settings.get("stash_api_key", ""),
-            )
-            progress = auto.get_progress()
-            if progress.get("total", 0) > 0:
-                job["render_progress"] = progress
-                # Calculate overall progress: 50-90% is rendering
-                render_pct = progress["percent"]
-                job["progress"] = 50 + int(render_pct * 0.4)  # 50% + up to 40%
-        except Exception:
-            pass
+    if status["current"]:
+        job = status["current"]
+        return jsonify({
+            "status": job["status"],
+            "message": job["message"],
+            "progress": job["progress"],
+            "step": job["step"],
+            "result": job["result"],
+        })
+    elif status["queue"]:
+        return jsonify({
+            "status": "queued",
+            "message": f"{len(status['queue'])} job(s) in queue",
+            "progress": 0,
+            "step": "queued",
+            "result": None,
+        })
+    else:
+        return jsonify({
+            "status": "idle",
+            "message": "",
+            "progress": 0,
+            "step": "idle",
+            "result": None,
+        })
 
-    return jsonify(job)
+
+@app.route("/api/queue")
+def api_queue():
+    """Get full queue status including current job, pending, and history."""
+    return jsonify(job_manager.get_status())
+
+
+@app.route("/api/job/<job_id>")
+def api_job(job_id):
+    """Get status of a specific job."""
+    job = job_manager.get_job(job_id)
+    if job:
+        return jsonify(job.to_dict())
+    return jsonify({"error": "Job not found"}), 404
+
+
+@app.route("/api/job/<job_id>", methods=["DELETE"])
+def api_cancel_job(job_id):
+    """Cancel a queued job."""
+    if job_manager.cancel_job(job_id):
+        return jsonify({"success": True})
+    return jsonify({"error": "Job not found or already running"}), 400
 
 
 @app.route("/api/settings", methods=["POST"])
@@ -768,16 +1052,13 @@ def api_settings():
 
 @app.route("/api/create", methods=["POST"])
 def api_create():
-    global current_job
-
-    with job_lock:
-        if current_job["status"] == "running":
-            return jsonify({"error": "A job is already running"})
+    """Add a new job to the queue."""
+    import random as rand_module
 
     data = request.json
     settings = load_settings()
 
-    # Parse tags - handle both string ("tag1, tag2") and list (["tag1", "tag2"]) formats
+    # Parse tags
     tags_input = data.get("tags", "")
     if isinstance(tags_input, list):
         tags = [t.strip() for t in tags_input if isinstance(t, str) and t.strip()]
@@ -786,50 +1067,48 @@ def api_create():
     else:
         tags = []
 
-    # Clip count - None means auto (server will calculate based on audio duration)
-    clip_count = data.get("clipCount")  # None = auto, otherwise use provided value
-
-    # Helper to safely get string value
-    def get_str(key, default=""):
-        val = data.get(key, default)
-        if isinstance(val, str):
-            return val.strip() or None
-        return None
-
-    # Handle audio path - could be full path, relative path, or just filename
+    # Handle audio path - supports "random" to pick a random track
     audio_path = data.get("audio", "")
-    if audio_path and not Path(audio_path).is_absolute():
-        # Try to find it in the audio tracks directory
-        audio_dir = settings.get("audio_tracks_dir", "")
+    audio_dir = settings.get("audio_tracks_dir", "")
+
+    # If empty or "random", pick a random audio file
+    if not audio_path or audio_path.lower() == "random":
+        audio_files = get_audio_files(audio_dir)
+        if audio_files:
+            chosen = rand_module.choice(audio_files)
+            audio_path = chosen["path"]
+        else:
+            return jsonify({"error": "No audio files found in audio directory"}), 400
+    elif not Path(audio_path).is_absolute():
+        # Try to resolve relative path
         if audio_dir:
             full_path = Path(audio_dir) / audio_path
             if full_path.exists():
                 audio_path = str(full_path)
             else:
-                # Maybe it's just a filename - search for it
+                # Search for it
                 for f in Path(audio_dir).rglob("*"):
                     if f.name == audio_path or str(f.relative_to(audio_dir)) == audio_path:
                         audio_path = str(f)
                         break
 
-    # Start background thread
-    thread = threading.Thread(
-        target=run_compilation,
-        args=(
-            get_str("performer"),
-            get_str("studio"),
-            get_str("search"),
-            tags,
-            audio_path,
-            get_str("outputDir") or settings.get("output_dir", ""),
-            clip_count,
-            settings,
-        ),
-    )
-    thread.daemon = True
-    thread.start()
+    # Validate audio file exists
+    if not Path(audio_path).exists():
+        return jsonify({"error": f"Audio file not found: {audio_path}"}), 400
 
-    return jsonify({"success": True})
+    # Build job params
+    params = {
+        "performer": (data.get("performer") or "").strip() or None,
+        "studio": (data.get("studio") or "").strip() or None,
+        "search": (data.get("search") or "").strip() or None,
+        "tags": tags,
+        "audio": audio_path,
+        "clip_count": data.get("clipCount"),
+        "output_dir": (data.get("outputDir") or "").strip() or settings.get("output_dir", ""),
+    }
+
+    job = job_manager.add_job(params)
+    return jsonify({"success": True, "job_id": job.id})
 
 
 def main():
@@ -842,7 +1121,7 @@ def main():
     args = parser.parse_args()
 
     print(f"Starting PMV Creator web interface at http://{args.host}:{args.port}")
-    app.run(host=args.host, port=args.port, debug=False)
+    app.run(host=args.host, port=args.port, debug=False, threaded=True)
 
 
 if __name__ == "__main__":

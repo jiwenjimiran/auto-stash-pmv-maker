@@ -729,9 +729,13 @@ class ClipMashAuto:
                 continue
 
             file_path = scene["files"][0]["path"].replace("\\", "/")
+            # Convert Windows path to Linux path for matching
+            linux_file_path = file_path
+            if linux_file_path.startswith("Z:/") or linux_file_path.startswith("z:/"):
+                linux_file_path = "/mnt/z/" + linux_file_path[3:]
 
             # Check if already in ClipMash (by stash scene ID or file path)
-            video_id = existing_by_stash_id.get(str(scene_id)) or existing_by_path.get(file_path)
+            video_id = existing_by_stash_id.get(str(scene_id)) or existing_by_path.get(linux_file_path)
             if video_id:
                 for m in markers_by_scene[scene_id]:
                     imported.append({
@@ -743,139 +747,206 @@ class ClipMashAuto:
             else:
                 scene_ids_to_import.append(scene_id)
 
-        # Batch-import new scenes from Stash using ClipMash's stash import.
-        # Import in small batches to avoid timeouts (each scene requires
-        # ffprobe + preview generation which can take several seconds).
+        # Import videos - use local file paths for .mp4 files (faster),
+        # but fall back to Stash import for other formats like .mkv
+        # (ClipMash local import only supports .mp4)
         if scene_ids_to_import:
-            # Push Stash credentials to ClipMash so it can pull scenes
-            self.ensure_stash_config()
+            # Build scene_id -> file_path mapping and separate by extension
+            mp4_scenes = {}  # Can use local import
+            other_scenes = []  # Must use Stash import
 
-            BATCH_SIZE = 5
-            total_imported = 0
-            total_to_import = len(scene_ids_to_import)
-            failed_ids = []
-
-            for batch_start in range(0, total_to_import, BATCH_SIZE):
-                batch = scene_ids_to_import[batch_start:batch_start + BATCH_SIZE]
-                batch_num = batch_start // BATCH_SIZE + 1
-                total_batches = (total_to_import + BATCH_SIZE - 1) // BATCH_SIZE
-                print(f"  Importing batch {batch_num}/{total_batches} ({len(batch)} scenes)...", end="", flush=True)
-
-                try:
-                    r = requests.post(
-                        f"{self.clipmash_url}/api/library/video",
-                        json={
-                            "type": "stash",
-                            "sceneIds": [int(sid) for sid in batch],
-                        },
-                        timeout=60 * len(batch),  # ~60s per scene for ffprobe + preview
-                    )
-                    if r.status_code == 200:
-                        result = r.json()
-                        if isinstance(result, list):
-                            for v in result:
-                                vid_id = v.get("id")
-                                stash_id = v.get("stashSceneId")
-                                fp = (v.get("filePath") or "").replace("\\", "/")
-
-                                if not vid_id:
-                                    continue
-
-                                # Update lookup caches
-                                if fp:
-                                    existing_by_path[fp] = vid_id
-                                if stash_id is not None:
-                                    existing_by_stash_id[str(stash_id)] = vid_id
-
-                                # Match back to our markers by stash scene ID
-                                matched_scene_id = str(stash_id) if stash_id is not None else None
-                                if matched_scene_id and matched_scene_id in markers_by_scene:
-                                    for m in markers_by_scene[matched_scene_id]:
-                                        imported.append({
-                                            "video_id": vid_id,
-                                            "scene_id": matched_scene_id,
-                                            "path": fp or m["scene"]["files"][0]["path"],
-                                            "marker": m,
-                                        })
-                            total_imported += len(result)
-                            print(f" OK ({len(result)} videos)")
+            for scene_id in scene_ids_to_import:
+                if scene_id in markers_by_scene:
+                    marker = markers_by_scene[scene_id][0]
+                    scene = marker["scene"]
+                    if scene.get("files"):
+                        file_path = scene["files"][0]["path"].replace("\\", "/")
+                        if file_path.lower().endswith(".mp4"):
+                            mp4_scenes[scene_id] = file_path
                         else:
-                            print(f" unexpected response type")
-                    else:
-                        print(f" HTTP {r.status_code}")
-                        failed_ids.extend(batch)
-                except Exception as e:
-                    print(f" error: {e}")
-                    failed_ids.extend(batch)
+                            other_scenes.append(scene_id)
+
+            # For non-mp4 files, use Stash import directly (more reliable)
+            if other_scenes:
+                print(f"  Importing {len(other_scenes)} non-mp4 videos via Stash...")
+                self.ensure_stash_config()
+                self._stash_import_fallback(
+                    other_scenes, markers_by_scene,
+                    existing_by_path, existing_by_stash_id, imported,
+                )
+
+            # For mp4 files, try local import (faster)
+            if not mp4_scenes:
+                # No mp4 files to import locally
+                return imported
+
+            # Group mp4 scenes by parent directory to minimize API calls
+            dirs_to_scenes = {}
+            for scene_id, file_path in mp4_scenes.items():
+                parent_dir = str(Path(file_path).parent).replace("\\", "/")
+                # Convert Windows path (Z:/) to Linux path (/mnt/z/) for ClipMash container
+                if parent_dir.startswith("Z:/"):
+                    parent_dir = "/mnt/z/" + parent_dir[3:]
+                elif parent_dir.startswith("z:/"):
+                    parent_dir = "/mnt/z/" + parent_dir[3:]
+                # Also convert the file_path for matching later
+                linux_file_path = file_path
+                if linux_file_path.startswith("Z:/") or linux_file_path.startswith("z:/"):
+                    linux_file_path = "/mnt/z/" + linux_file_path[3:]
+                if parent_dir not in dirs_to_scenes:
+                    dirs_to_scenes[parent_dir] = []
+                dirs_to_scenes[parent_dir].append((scene_id, linux_file_path))
+
+            TIMEOUT_PER_DIR = 60  # Local ffprobe is much faster
+            MAX_RETRIES = 2
+            total_imported = 0
+            total_dirs = len(dirs_to_scenes)
+            failed_scene_ids = []
+
+            print(f"  Importing {len(mp4_scenes)} mp4 videos from {total_dirs} directories...")
+
+            for dir_num, (parent_dir, scenes_in_dir) in enumerate(dirs_to_scenes.items(), 1):
+                # Retry logic with backoff
+                success = False
+                for retry in range(MAX_RETRIES + 1):
+                    if retry > 0:
+                        wait_time = 3 * retry
+                        print(f"  Retry {retry}/{MAX_RETRIES} after {wait_time}s...", end="", flush=True)
+                        time.sleep(wait_time)
+
+                    print(f"  Dir {dir_num}/{total_dirs}: {parent_dir} ({len(scenes_in_dir)} videos)...", end="", flush=True)
+
+                    try:
+                        r = requests.post(
+                            f"{self.clipmash_url}/api/library/video",
+                            json={
+                                "type": "local",
+                                "path": parent_dir,
+                                "recurse": False,
+                            },
+                            timeout=TIMEOUT_PER_DIR * len(scenes_in_dir),
+                        )
+                        if r.status_code == 200:
+                            result = r.json()
+                            if isinstance(result, list):
+                                print(f" imported {len(result)} files...", end="", flush=True)
+
+                                # Build path -> video_id lookup from results
+                                for v in result:
+                                    vid_id = v.get("id")
+                                    fp = (v.get("filePath") or "").replace("\\", "/")
+                                    if vid_id and fp:
+                                        existing_by_path[fp] = vid_id
+
+                                # Match imported videos to our scenes
+                                matched_count = 0
+                                for scene_id, file_path in scenes_in_dir:
+                                    video_id = existing_by_path.get(file_path)
+                                    if video_id and scene_id in markers_by_scene:
+                                        for m in markers_by_scene[scene_id]:
+                                            imported.append({
+                                                "video_id": video_id,
+                                                "scene_id": scene_id,
+                                                "path": file_path,
+                                                "marker": m,
+                                            })
+                                        matched_count += 1
+                                    elif not video_id:
+                                        # Debug: file not found in import results
+                                        print(f"\n    WARNING: File not in results: {file_path}", flush=True)
+
+                                total_imported += matched_count
+                                print(f" OK ({matched_count} matched)")
+                                success = True
+                                break  # Success, exit retry loop
+                            else:
+                                print(f" unexpected response")
+                        elif r.status_code == 500:
+                            print(f" HTTP 500")
+                            # Continue to retry
+                        else:
+                            print(f" HTTP {r.status_code}")
+                            break  # Non-retryable
+                    except requests.exceptions.Timeout:
+                        print(f" timeout")
+                        # Continue to retry
+                    except Exception as e:
+                        print(f" error: {e}")
+                        # Continue to retry
+
+                if not success:
+                    failed_scene_ids.extend([sid for sid, _ in scenes_in_dir])
 
             if total_imported > 0:
-                print(f"Imported {total_imported} videos from Stash via ClipMash")
+                print(f"Imported {total_imported} videos via local file access")
 
-            # Fallback for any failed batches
-            if failed_ids:
-                print(f"Retrying {len(failed_ids)} failed scenes via directory import...")
-                self._fallback_local_import(
-                    markers, failed_ids, markers_by_scene,
-                    existing_by_path, imported,
+            # If some scenes failed, try stash import as fallback
+            if failed_scene_ids:
+                print(f"  Falling back to Stash import for {len(failed_scene_ids)} failed scenes...")
+                self.ensure_stash_config()
+                self._stash_import_fallback(
+                    failed_scene_ids, markers_by_scene,
+                    existing_by_path, existing_by_stash_id, imported,
                 )
 
         return imported
 
-    def _fallback_local_import(
-        self, markers, scene_ids_to_import, markers_by_scene,
-        existing_by_path, imported,
+    def _stash_import_fallback(
+        self, scene_ids, markers_by_scene,
+        existing_by_path, existing_by_stash_id, imported,
     ):
-        """Fallback: import videos by scanning their parent directories."""
-        dirs_tried = set()
-        for marker in markers:
-            scene = marker["scene"]
-            scene_id = scene["id"]
-            if scene_id not in scene_ids_to_import:
-                continue
-            if not scene.get("files"):
-                continue
+        """Fallback: import videos via Stash HTTP streaming (slower but more reliable)."""
+        BATCH_SIZE = 3
+        TIMEOUT_PER_SCENE = 120
 
-            file_path = scene["files"][0]["path"]
-            parent_dir = str(Path(file_path).parent).replace("\\", "/")
+        for batch_start in range(0, len(scene_ids), BATCH_SIZE):
+            batch = scene_ids[batch_start:batch_start + BATCH_SIZE]
+            batch_num = batch_start // BATCH_SIZE + 1
+            total_batches = (len(scene_ids) + BATCH_SIZE - 1) // BATCH_SIZE
 
-            if parent_dir in dirs_tried:
-                continue
-            dirs_tried.add(parent_dir)
+            print(f"  Stash fallback {batch_num}/{total_batches}...", end="", flush=True)
 
             try:
                 r = requests.post(
                     f"{self.clipmash_url}/api/library/video",
-                    json={"type": "local", "path": parent_dir, "recurse": False},
-                    timeout=120,
+                    json={
+                        "type": "stash",
+                        "sceneIds": [int(sid) for sid in batch],
+                    },
+                    timeout=TIMEOUT_PER_SCENE * len(batch),
                 )
                 if r.status_code == 200:
                     result = r.json()
                     if isinstance(result, list):
                         for v in result:
                             vid_id = v.get("id")
+                            stash_id = v.get("stashSceneId")
                             fp = (v.get("filePath") or "").replace("\\", "/")
-                            if vid_id and fp:
-                                existing_by_path[fp] = vid_id
-            except Exception:
-                continue
 
-        # Now try matching the newly imported videos back to markers
-        for scene_id in scene_ids_to_import:
-            if scene_id not in markers_by_scene:
-                continue
-            for m in markers_by_scene[scene_id]:
-                scene = m["scene"]
-                if not scene.get("files"):
-                    continue
-                fp = scene["files"][0]["path"].replace("\\", "/")
-                video_id = existing_by_path.get(fp)
-                if video_id:
-                    imported.append({
-                        "video_id": video_id,
-                        "scene_id": scene_id,
-                        "path": scene["files"][0]["path"],
-                        "marker": m,
-                    })
+                            if not vid_id:
+                                continue
+
+                            if fp:
+                                existing_by_path[fp] = vid_id
+                            if stash_id is not None:
+                                existing_by_stash_id[str(stash_id)] = vid_id
+
+                            matched_scene_id = str(stash_id) if stash_id is not None else None
+                            if matched_scene_id and matched_scene_id in markers_by_scene:
+                                for m in markers_by_scene[matched_scene_id]:
+                                    imported.append({
+                                        "video_id": vid_id,
+                                        "scene_id": matched_scene_id,
+                                        "path": fp or m["scene"]["files"][0]["path"],
+                                        "marker": m,
+                                    })
+                        print(f" OK ({len(result)} videos)")
+                    else:
+                        print(f" unexpected response")
+                else:
+                    print(f" HTTP {r.status_code}")
+            except Exception as e:
+                print(f" error: {e}")
 
     def create_markers_in_clipmash(self, imported_videos: list) -> list:
         """Create markers in ClipMash from Stash markers."""
@@ -1018,7 +1089,7 @@ class ClipMashAuto:
 
         if not stash_markers:
             print("No markers found in Stash!")
-            return None
+            return {"status": "failed", "error": "No markers found in Stash for the specified filter"}
         print(f"Found {len(stash_markers)} markers from Stash")
 
         # Get song duration first so we know how many clips we actually need
@@ -1028,7 +1099,7 @@ class ClipMashAuto:
         song_data = self.upload_song(audio_path)
         if not song_data:
             print("Failed to upload song!")
-            return None
+            return {"status": "failed", "error": "Failed to upload audio file to ClipMash"}
 
         song_id = song_data["songId"]
         beats = song_data["beats"]
@@ -1074,8 +1145,12 @@ class ClipMashAuto:
                 print(f"  Have {len(imported)} clips, need {min_clips_needed}. Fetching more...")
                 retry_count += 1
 
-        unique_videos = len(set(item["video_id"] for item in imported))
+        unique_videos = len(set(item["video_id"] for item in imported)) if imported else 0
         print(f"Ready: {unique_videos} videos, {len(imported)} marker-clips")
+
+        if len(imported) == 0:
+            print(f"ERROR: No videos could be imported!")
+            return {"status": "failed", "error": f"Failed to import any videos from the {len(stash_markers)} markers found. Check if ClipMash can access the video files."}
 
         if len(imported) < min_clips_needed:
             print(f"Warning: Only got {len(imported)} clips, need {min_clips_needed} for full audio coverage")
@@ -1088,7 +1163,7 @@ class ClipMashAuto:
 
         if not cm_markers:
             print("No markers available!")
-            return None
+            return {"status": "failed", "error": f"Failed to import videos - got {len(imported)} clips but couldn't create markers in ClipMash"}
 
         # Calculate total marker duration available
         total_marker_duration = sum(
@@ -1377,7 +1452,7 @@ def main():
     import os
 
     # Load config
-    load_dotenv(Path(".env"))
+    load_dotenv()
 
     parser = argparse.ArgumentParser(description="Automated PMV creation with ClipMash")
     parser.add_argument("--tag", "-t", action="append", help="Marker tag(s) to filter by. Can be specified multiple times (e.g., -t Blowjob_AI -t Cumshot)")
@@ -1399,7 +1474,7 @@ def main():
 
     if not auto.check_health():
         print("Error: ClipMash is not running at http://localhost:5174")
-        print("Start it with: ClipMash before running this script.")
+        print("Start ClipMash before running this script.")
         sys.exit(1)
 
     if args.cleanup:

@@ -314,3 +314,8 @@ dist
 
 
 /audio_tracks
+
+# Project-specific
+settings.json
+NUL
+.claude/

@@ -75,10 +75,7 @@ class Config:
                     load_dotenv(env_path)
                     break
             else:
-                # No .env found, try default location
-                default_env = Path(".env")
-                if default_env.exists():
-                    load_dotenv(default_env)
+                pass  # No .env found; configure via environment variables
 
         # Load values with defaults
         stash_url = os.getenv("STASH_URL", "http://localhost:9999")
